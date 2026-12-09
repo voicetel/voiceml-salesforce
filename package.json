@@ -1,0 +1,46 @@
+{
+  "name": "@voicetel/voiceml-salesforce",
+  "version": "0.1.0",
+  "private": true,
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "description": "VoiceML Service Cloud Voice connector and Salesforce packaging",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "vite build",
+    "dev": "concurrently -k -n api,web \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "node --watch server/index.js",
+    "dev:web": "vite",
+    "start": "node server/index.js",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "check": "npm run lint && npm test && npm run build",
+    "sf:deploy": "node scripts/check-salesforce-metadata.mjs && sf project deploy start --source-dir force-app",
+    "sf:validate": "sf project deploy validate --source-dir force-app"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1",
+    "@salesforce/scv-connector-base": "^4.9.2",
+    "avro-js": "^1.12.2",
+    "compression": "^1.8.1",
+    "express": "^5.2.1",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
+    "sip.js": "^0.21.2",
+    "underscore": "^1.13.8"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.2",
+    "@vitest/coverage-v8": "^4.1.0",
+    "concurrently": "^9.2.1",
+    "eslint": "^9.39.2",
+    "globals": "^16.5.0",
+    "vite": "^7.3.1",
+    "vitest": "^4.1.0"
+  }
+}

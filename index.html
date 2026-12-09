@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>VoiceML Salesforce Connector</title>
+        <link rel="stylesheet" href="/src/styles.css" />
+    </head>
+    <body>
+        <main class="connector-shell" aria-live="polite">
+            <img src="/voiceml.svg" alt="VoiceML" class="brand" />
+            <h1>VoiceML Service Cloud Voice</h1>
+            <p><a href="/messages">Open SMS and MMS messages</a></p>
+            <p id="status" class="status">Loading connector…</p>
+            <section id="standalone-controls" class="standalone" hidden>
+                <p class="hint">Standalone development controls. Salesforce uses these same adapter methods through the SCV SDK.</p>
+                <label for="destination">Destination</label>
+                <div class="dial-row">
+                    <input id="destination" type="tel" autocomplete="tel" placeholder="+E.164 number" />
+                    <button id="dial" type="button">Call</button>
+                </div>
+                <div class="call-controls">
+                    <button id="answer" type="button" hidden>Answer</button>
+                    <button id="mute" type="button" disabled>Mute</button>
+                    <button id="hold" type="button" disabled>Hold</button>
+                    <button id="hangup" type="button" disabled>Hang up</button>
+                </div>
+                <audio id="remote-audio" autoplay></audio>
+            </section>
+        </main>
+        <script type="module" src="/src/main.js"></script>
+    </body>
+</html>

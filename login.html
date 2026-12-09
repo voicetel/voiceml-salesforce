@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Sign in to VoiceML</title>
+        <link rel="stylesheet" href="/src/styles.css" />
+    </head>
+    <body>
+        <main class="login-shell">
+            <img src="/voiceml.svg" alt="VoiceML" class="brand" />
+            <h1>Connect your VoiceML account</h1>
+            <p class="hint">Credentials are used only for this browser tab. The VoiceML API key is held in an expiring server session and is never saved in browser storage.</p>
+            <form id="login-form">
+                <fieldset>
+                    <legend>VoiceML REST API</legend>
+                    <label>Account SID<input name="accountSid" required pattern="AC[0-9a-fA-F]{32}" autocomplete="off" /></label>
+                    <label>API key<input name="apiKey" type="password" required autocomplete="off" /></label>
+                    <label>API base URL<input name="baseUrl" type="url" value="https://voiceml.voicetel.com" required /></label>
+                </fieldset>
+                <fieldset>
+                    <legend>WebRTC softphone</legend>
+                    <label>SIP username<input name="sipUsername" required autocomplete="username" /></label>
+                    <label>SIP password<input name="sipPassword" type="password" required autocomplete="current-password" /></label>
+                    <label>SIP domain<input name="sipDomain" required placeholder="example.vml.voice.tel" /></label>
+                    <label>Secure WebSocket URL<input name="wssServer" type="url" required placeholder="wss://edge.example.com:7443" /></label>
+                    <label>Caller ID<input name="callerId" type="tel" required placeholder="+E.164 number" /></label>
+                    <label>ICE / TURN servers (optional JSON)<textarea name="iceServers" rows="2" spellcheck="false" placeholder='[{"urls":"turn:turn.example.com:3478","username":"…","credential":"…"}]'></textarea></label>
+                    <p class="hint">Leave empty to use the deployment default. Each entry needs a <code>urls</code> value starting with <code>stun:</code> or <code>turn:</code>; TURN needs <code>username</code> and <code>credential</code>.</p>
+                </fieldset>
+                <button type="submit">Connect</button>
+                <details id="callback-details" hidden>
+                    <summary>VoiceML callback configuration</summary>
+                    <label for="webhook-url">Recording/transcription callback URL</label>
+                    <input id="webhook-url" readonly />
+                    <p class="hint">Use this URL for RecordingStatusCallback and for &lt;Start&gt;&lt;Transcription&gt; StatusCallbackUrl on the VoiceML application or TwiML workflow that owns the agent’s call.</p>
+                </details>
+                <p id="login-error" class="error" role="alert"></p>
+            </form>
+        </main>
+        <script type="module" src="/src/login.js"></script>
+    </body>
+</html>

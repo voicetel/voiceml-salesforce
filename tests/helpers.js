@@ -1,0 +1,134 @@
+import { vi } from 'vitest';
+import { EventEmitter } from '../src/events.js';
+import { VoiceMLSdk } from '../src/voiceml-sdk.js';
+
+export const ACCOUNT_SID = 'AC11111111111111111111111111111111';
+export const CALL_SID = 'CAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+export const RECORDING_SID = 'REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+export const CALLER_ID = '+18025550191';
+export const CUSTOMER_NUMBER = '+16315550100';
+export const AGENT_ID = '005000000000000AAA';
+export const VOICE_CALL_ID = '0LQ000000000000AAA';
+
+export function tenant() {
+    return {
+        scrtBaseUrl: 'https://example.my.salesforce-scrt.com',
+        orgId: '00D000000000000AAA',
+        callCenterName: 'VoiceML_Contact_Center',
+    };
+}
+
+export function callCenterConfig() {
+    return {
+        ...tenant(),
+        scrtUrl: tenant().scrtBaseUrl,
+        organizationId: tenant().orgId,
+        userId: AGENT_ID,
+        userName: 'agent@example.com',
+        userFullName: 'Test Agent',
+        '/reqGeneralInfo/reqInternalName': tenant().callCenterName,
+    };
+}
+
+export class FakeSoftphone extends EventEmitter {
+    constructor() {
+        super();
+        this.configuration = {
+            sipUsername: 'agent1',
+            sipPassword: 'not-a-real-password',
+            sipDomain: 'example.vml.voice.tel',
+            wssServer: 'wss://example.vml.voice.tel:8443',
+            callerId: CALLER_ID,
+        };
+        this.ready = false;
+        this.start = vi.fn(async () => { this.ready = true; });
+        this.stop = vi.fn(async () => { this.ready = false; });
+        this.dial = vi.fn(async () => ({ sessionId: 'sip-outbound-1', providerCallId: CALL_SID }));
+        this.accept = vi.fn(async () => {});
+        this.decline = vi.fn(async () => {});
+        this.end = vi.fn(async () => {});
+        this.mute = vi.fn(async () => {});
+        this.hold = vi.fn(async () => {});
+        this.sendDigits = vi.fn(async () => {});
+        this.updateIceServers = vi.fn(() => true);
+    }
+}
+
+export function fakeApi() {
+    return {
+        hasSession: true,
+        setSession: vi.fn(function (session) { this.hasSession = Boolean(session); }),
+        logout: vi.fn(async () => ({ success: true })),
+        config: vi.fn(async () => ({ iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'turn:turn.cloudflare.com:3478?transport=udp', username: 'cf-user', credential: 'cf-pass' }] })),
+        createVoiceCall: vi.fn(async () => ({ voiceCallId: VOICE_CALL_ID })),
+        updateVoiceCall: vi.fn(async () => ({ success: true })),
+        createTranscript: vi.fn(async () => ({ result: 'created' })),
+        sendRealtimeTranscript: vi.fn(async () => ({ result: 'created' })),
+        startRecording: vi.fn(async () => ({ sid: RECORDING_SID, status: 'in-progress' })),
+        setRecordingPaused: vi.fn(async (_callSid, paused) => ({ sid: RECORDING_SID, status: paused ? 'paused' : 'in-progress' })),
+        listCallRecordings: vi.fn(async () => ({ recordings: [] })),
+        createRecordingLink: vi.fn(async ({ callId }) => ({
+            url: `https://connector.example.com/api/public/recordings/grant/content?callId=${callId}`,
+            duration: 12,
+        })),
+    };
+}
+
+export function makeSdk({ api = fakeApi(), softphone = new FakeSoftphone(), ready = true } = {}) {
+    if (ready) {
+        softphone.ready = true;
+    }
+    const publish = vi.fn();
+    const publishFailure = vi.fn();
+    let id = 0;
+    const sdk = new VoiceMLSdk({
+        api,
+        softphone,
+        publish,
+        publishFailure,
+        connectorOrigin: 'https://connector.example.com',
+        idGenerator: () => `test-${++id}`,
+        now: () => new Date('2026-12-08T12:00:00.000Z'),
+    });
+    return { sdk, api, softphone, publish, publishFailure };
+}
+
+export async function initSdk(sdk, config = callCenterConfig()) {
+    await sdk.init(config);
+    sdk.softphone.ready = true;
+}
+
+export function appConfig(overrides = {}) {
+    return {
+        host: '127.0.0.1',
+        port: 0,
+        publicBaseUrl: 'https://connector.example.com',
+        distDirectory: null,
+        scvPrivateKey: null,
+        scvPrivateKeyFile: null,
+        scvAllowedOrgIds: new Set(),
+        scvProviderName: 'voiceml',
+        scvAllowInsecureDev: false,
+        voicemlAllowedBaseUrls: ['https://voiceml.voicetel.com'],
+        recordingLinkSecret: 'test-only-recording-link-secret',
+        recordingLinkTtlSeconds: 300,
+        mediaMaxBytes: 1048576,
+        mediaLinkTtlSeconds: 86400,
+        mediaRetentionSeconds: 604800,
+        sessionTtlSeconds: 3600,
+        sessionMaxActive: 1000,
+        sessionRateLimitPerMinute: 30,
+        syncMaxPages: 20,
+        voicemlAllowedAccountSids: [],
+        requestTimeoutMs: 1000,
+        ...overrides,
+    };
+}
+
+export function sessionCredentials() {
+    return {
+        accountSid: ACCOUNT_SID,
+        apiKey: 'test-only-api-key',
+        baseUrl: 'https://voiceml.voicetel.com',
+    };
+}

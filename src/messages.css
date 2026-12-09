@@ -1,0 +1,121 @@
+body {
+    background: #eef2f8;
+}
+
+.app-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: end;
+    gap: 20px;
+    padding: 20px 28px;
+    background: #fff;
+    border-bottom: 1px solid #dce2ed;
+}
+
+.app-header h1 { margin: 0 0 4px; }
+.app-header p { margin: 0; color: #526079; }
+.app-header nav { display: flex; gap: 14px; }
+.app-header nav a { color: #1769ff; font-weight: 600; text-decoration: none; }
+
+.messaging-layout {
+    display: grid;
+    grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+    height: calc(100vh - 116px);
+    min-height: 560px;
+}
+
+.conversation-panel {
+    background: #fff;
+    border-right: 1px solid #dce2ed;
+    overflow-y: auto;
+}
+
+.panel-actions {
+    display: flex;
+    gap: 8px;
+    padding: 14px;
+    border-bottom: 1px solid #dce2ed;
+}
+button.secondary { background: #526079; }
+
+.conversation-item {
+    display: block;
+    width: 100%;
+    padding: 14px 16px;
+    border: 0;
+    border-bottom: 1px solid #e8edf4;
+    border-radius: 0;
+    background: #fff;
+    color: #152238;
+    text-align: left;
+    cursor: pointer;
+}
+.conversation-item:hover { background: #f1f5fb; }
+.conversation-item.active { background: #e4edff; border-left: 4px solid #1769ff; padding-left: 12px; }
+.conversation-item strong, .conversation-item span { display: block; }
+.conversation-item .preview { color: #526079; font-size: 13px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-item .meta { color: #6d7a91; font-size: 12px; margin-top: 4px; }
+
+.thread-panel {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+.thread-header { padding: 18px 24px; background: #fff; border-bottom: 1px solid #dce2ed; }
+.thread-header h2 { margin: 0 0 4px; font-size: 19px; }
+.thread-header p { margin: 0; }
+.thread-messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.message {
+    max-width: min(680px, 86%);
+    padding: 11px 14px;
+    border-radius: 13px;
+    background: #fff;
+    box-shadow: 0 1px 2px rgb(21 34 56 / 8%);
+    align-self: flex-start;
+}
+.message.outbound-api, .message.outbound-reply, .message.outbound-call {
+    align-self: flex-end;
+    background: #1769ff;
+    color: #fff;
+}
+.message-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.message-meta { display: flex; gap: 8px; align-items: center; margin-top: 5px; font-size: 12px; color: #6d7a91; }
+.message.outbound-api .message-meta, .message.outbound-reply .message-meta, .message.outbound-call .message-meta { color: #d9e6ff; }
+.message.failed, .message.undelivered { background: #b3261e; }
+.message-status { font-weight: 600; }
+.message-attachments { display: grid; gap: 8px; margin-top: 9px; }
+.attachment-image { display: block; max-width: 260px; max-height: 260px; border-radius: 8px; }
+.attachment-link { color: inherit; text-decoration: underline; }
+.attachment-unavailable { font-size: 13px; font-style: italic; }
+.opt-out-label { display: inline-block; padding: 1px 5px; border-radius: 4px; background: rgb(0 0 0 / 12%); }
+
+.send-form {
+    display: grid;
+    gap: 12px;
+    padding: 18px 22px;
+    background: #fff;
+    border-top: 1px solid #dce2ed;
+}
+.recipient-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.attachment-row { display: grid; gap: 5px; }
+.send-actions { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.send-actions .error { flex: 1; }
+.empty-state { color: #526079; text-align: center; padding: 40px 20px; }
+.integration-settings { margin: 20px 28px; padding: 16px 20px; background: #fff; border-radius: 10px; }
+.callback-row { display: flex; gap: 8px; margin-top: 7px; }
+
+@media (max-width: 760px) {
+    .messaging-layout { grid-template-columns: 1fr; height: auto; }
+    .conversation-panel { max-height: 240px; border-right: 0; border-bottom: 1px solid #dce2ed; }
+    .thread-messages { min-height: 340px; }
+    .recipient-row { grid-template-columns: 1fr; }
+    .app-header { align-items: start; }
+}

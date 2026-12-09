@@ -1,0 +1,11 @@
+<callCenter>
+    <section sortOrder="0" name="reqGeneralInfo" label="General Information">
+        <item sortOrder="0" name="reqInternalName" label="InternalName">VoiceML_Contact_Center</item>
+        <item sortOrder="1" name="reqDisplayName" label="Display Name">VoiceML Contact Center</item>
+        <item sortOrder="2" name="reqVendorInfoApiName" label="Conversation Vendor Info Developer Name">voiceML</item>
+    </section>
+    <section sortOrder="1" name="reqHvcc" label="SCV Settings">
+        <item sortOrder="0" name="reqTelephonyIntegrationCertificate" label="Telephony Integration Certificate">REPLACE_WITH_PUBLIC_CERTIFICATE_PEM</item>
+        <item sortOrder="1" name="reqLongDistPrefix" label="Long Distance Prefix">+1</item>
+    </section>
+</callCenter>

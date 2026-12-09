@@ -1,0 +1,158 @@
+import { Constants } from '@salesforce/scv-connector-base';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { CALL_SID, CUSTOMER_NUMBER, initSdk, makeSdk, VOICE_CALL_ID } from './helpers.js';
+
+function events(publish, eventType) {
+    return publish.mock.calls.filter(([event]) => event.eventType === eventType);
+}
+
+describe('VoiceML SDK call lifecycle', () => {
+    let context;
+    beforeEach(async () => {
+        context = makeSdk();
+        await initSdk(context.sdk);
+    });
+
+    it('creates the SCRT VoiceCall before starting an outbound SIP leg', async () => {
+        const { sdk, api, softphone } = context;
+        const result = await sdk.dial({ phoneNumber: CUSTOMER_NUMBER, type: 'PhoneNumber' });
+        expect(api.createVoiceCall).toHaveBeenCalledBefore(softphone.dial);
+        expect(api.createVoiceCall.mock.calls[0][1]).toMatchObject({
+            vendorCallKey: 'scv-test-1',
+            initiationMethod: 'Outbound',
+            to: CUSTOMER_NUMBER,
+        });
+        expect(result.call).toMatchObject({
+            callId: 'scv-test-1',
+            state: Constants.CALL_STATE.RINGING,
+            phoneNumber: CUSTOMER_NUMBER,
+        });
+        expect(result.call.callAttributes.voiceCallId).toBe(VOICE_CALL_ID);
+        expect(result.call.callSubtype).toBe(Constants.CALL_SUBTYPE.WEB_RTC);
+        expect(sdk.getActiveCalls().activeCalls).toHaveLength(1);
+        expect(events(context.publish, Constants.VOICE_EVENT_TYPE.CALL_STARTED)).toHaveLength(0);
+    });
+
+    it('refreshes ICE servers before dialing and answering, and keeps the old ones when a refresh fails', async () => {
+        const { sdk, api, softphone } = context;
+        api.config.mockClear();
+        softphone.updateIceServers.mockClear();
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        expect(api.config).toHaveBeenCalledBefore(softphone.dial);
+        expect(softphone.updateIceServers).toHaveBeenCalledWith([
+            { urls: 'stun:stun.cloudflare.com:3478' },
+            { urls: 'turn:turn.cloudflare.com:3478?transport=udp', username: 'cf-user', credential: 'cf-pass' },
+        ]);
+        softphone.emit('ended', { sessionId: 'sip-outbound-1', reason: 'ended' });
+        await viWait();
+
+        softphone.emit('incoming', { sessionId: 'sip-inbound-9', from: CUSTOMER_NUMBER, providerCallId: CALL_SID });
+        await viWait();
+        api.config.mockRejectedValueOnce(new Error('connector down'));
+        softphone.updateIceServers.mockClear();
+        const call = sdk.getActiveCalls().activeCalls[0];
+        await sdk.acceptCall(call);
+        expect(softphone.accept).toHaveBeenCalled();
+        expect(softphone.updateIceServers).not.toHaveBeenCalled();
+    });
+
+    it('publishes a network-originated outbound connection once', async () => {
+        const { sdk, softphone, publish } = context;
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        softphone.emit('connected', { sessionId: 'sip-outbound-1', providerCallId: CALL_SID });
+        await viWait();
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.CALL_CONNECTED)).toHaveLength(1);
+        expect(sdk.calls.get('scv-test-1').providerCallId).toBe(CALL_SID);
+    });
+
+    it('creates and accepts an inbound call without duplicate connected or hangup events', async () => {
+        const { sdk, api, softphone, publish } = context;
+        softphone.emit('incoming', {
+            sessionId: 'sip-inbound-1',
+            from: CUSTOMER_NUMBER,
+            to: '+12165550192',
+            providerCallId: CALL_SID,
+        });
+        await viWait();
+        expect(api.createVoiceCall.mock.calls[0][1]).toMatchObject({
+            initiationMethod: 'Inbound',
+            from: CUSTOMER_NUMBER,
+        });
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.CALL_STARTED)).toHaveLength(1);
+        const call = sdk.getActiveCalls().activeCalls[0];
+        await sdk.acceptCall(call);
+        expect(call.state).toBe(Constants.CALL_STATE.CONNECTED);
+        softphone.emit('connected', { sessionId: 'sip-inbound-1', providerCallId: CALL_SID });
+        await viWait();
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.CALL_CONNECTED)).toHaveLength(0);
+        await sdk.endCall(call);
+        expect(sdk.getActiveCalls().activeCalls).toHaveLength(0);
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.HANGUP)).toHaveLength(0);
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.AFTER_CALL_WORK_STARTED)).toHaveLength(1);
+        expect(api.updateVoiceCall).toHaveBeenCalledWith(
+            expect.anything(),
+            VOICE_CALL_ID,
+            expect.objectContaining({ isActiveCall: false, agentInteractionDuration: 0 }),
+        );
+    });
+
+    it('publishes one hangup when the far end ends an answered call', async () => {
+        const { sdk, softphone, publish } = context;
+        softphone.emit('incoming', { sessionId: 'sip-inbound-1', from: CUSTOMER_NUMBER, providerCallId: CALL_SID });
+        await viWait();
+        await sdk.acceptCall(sdk.getActiveCalls().activeCalls[0]);
+        softphone.emit('ended', { sessionId: 'sip-inbound-1', reason: 'ended', detail: 'remote bye' });
+        await viWait();
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.HANGUP)).toHaveLength(1);
+        expect(sdk.calls.get('scv-test-1').phoneCall.reason).toBe(Constants.HANGUP_REASON.PHONE_CALL_ENDED);
+        softphone.emit('ended', { sessionId: 'sip-inbound-1', reason: 'remote bye' });
+        await viWait();
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.HANGUP)).toHaveLength(1);
+    });
+
+    it('declines an inbound call without publishing a duplicate hangup', async () => {
+        const { sdk, softphone, publish } = context;
+        softphone.emit('incoming', { sessionId: 'sip-inbound-1', from: CUSTOMER_NUMBER });
+        await viWait();
+        const call = sdk.getActiveCalls().activeCalls[0];
+        await sdk.declineCall(call);
+        expect(softphone.decline).toHaveBeenCalledWith('sip-inbound-1', 603);
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.HANGUP)).toHaveLength(0);
+        expect(call.state).toBe(Constants.CALL_STATE.ENDED);
+    });
+
+    it('rejects a second initial INVITE with busy and no new VoiceCall', async () => {
+        const { sdk, api, softphone } = context;
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        softphone.emit('incoming', { sessionId: 'sip-inbound-2', from: '+12165550192' });
+        await viWait();
+        expect(softphone.decline).toHaveBeenCalledWith('sip-inbound-2', 486);
+        expect(api.createVoiceCall).toHaveBeenCalledTimes(1);
+    });
+
+    it('finalizes SCRT and rethrows when the outbound SIP leg cannot start', async () => {
+        const { sdk, api, softphone, publish } = context;
+        softphone.dial.mockRejectedValue(new Error('WSS unavailable'));
+        await expect(sdk.dial({ phoneNumber: CUSTOMER_NUMBER })).rejects.toThrow('WSS unavailable');
+        expect(api.updateVoiceCall).toHaveBeenCalledWith(
+            expect.anything(),
+            VOICE_CALL_ID,
+            expect.objectContaining({ isActiveCall: false }),
+        );
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.HANGUP)).toHaveLength(0);
+    });
+
+    it('restores active calls for Salesforce replay and finishes wrap-up', async () => {
+        const { sdk } = context;
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        const call = sdk.getActiveCalls().activeCalls[0];
+        expect(call.connectionId).toBe(call.callId);
+        await sdk.endCall(call);
+        await sdk.endWrapup(call);
+        expect(sdk.calls.size).toBe(0);
+    });
+});
+
+async function viWait() {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+}

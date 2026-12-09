@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ConversationVendorInfo xmlns="http://soap.sforce.com/2006/04/metadata" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+    <einsteinConversationInsightsSupported>true</einsteinConversationInsightsSupported>
+    <partnerContactCenterListSupported>false</partnerContactCenterListSupported>
+    <namedCredentialSupported>false</namedCredentialSupported>
+    <partnerTransferDestinationsSupported>false</partnerTransferDestinationsSupported>
+    <agentSSOSupported>false</agentSSOSupported>
+    <keyProvisioningSupported>false</keyProvisioningSupported>
+    <universalCallRecordingAccessSupported>false</universalCallRecordingAccessSupported>
+    <partnerPhoneNumbersSupported>false</partnerPhoneNumbersSupported>
+    <clientAuthMode>Custom</clientAuthMode>
+    <serverAuthMode>None</serverAuthMode>
+    <connectorUrl>https://127.0.0.1:8080</connectorUrl>
+    <customLoginUrl>https://127.0.0.1:8080/login.html</customLoginUrl>
+    <developerName>voiceML</developerName>
+    <masterLabel>VoiceML</masterLabel>
+    <userSyncingSupported>false</userSyncingSupported>
+    <vendorType>ServiceCloudVoicePartner</vendorType>
+</ConversationVendorInfo>

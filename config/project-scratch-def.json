@@ -1,0 +1,12 @@
+{
+  "orgName": "VoiceML SCV Development",
+  "edition": "Developer",
+  "features": [
+    "ServiceCloudVoicePartnerTelephony:5"
+  ],
+  "settings": {
+    "lightningExperienceSettings": {
+      "enableS1DesktopEnabled": true
+    }
+  }
+}

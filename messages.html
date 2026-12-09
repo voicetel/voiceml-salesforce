@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>VoiceML Messages</title>
+        <link rel="stylesheet" href="/src/styles.css" />
+        <link rel="stylesheet" href="/src/messages.css" />
+    </head>
+    <body>
+        <header class="app-header">
+            <div>
+                <img src="/voiceml.svg" alt="VoiceML" class="brand" />
+                <h1>Messages</h1>
+                <p>SMS and MMS conversations with delivery status.</p>
+            </div>
+            <nav aria-label="Connector">
+                <a href="/">Calls</a>
+                <a href="/messages" aria-current="page">Messages</a>
+            </nav>
+        </header>
+
+        <main id="messaging-app" class="messaging-layout">
+            <aside class="conversation-panel" aria-label="Conversations">
+                <div class="panel-actions">
+                    <button id="new-conversation" type="button">New message</button>
+                    <button id="refresh" class="secondary" type="button">Refresh</button>
+                </div>
+                <p id="sync-status" class="hint" role="status"></p>
+                <div id="conversation-list" class="conversation-list" role="list"></div>
+            </aside>
+
+            <section class="thread-panel" aria-label="Selected conversation">
+                <header class="thread-header">
+                    <div>
+                        <h2 id="thread-contact">Select a conversation</h2>
+                        <p id="thread-status" class="hint">Choose an existing thread or start a new message.</p>
+                    </div>
+                </header>
+
+                <div id="thread-messages" class="thread-messages" aria-live="polite"></div>
+
+                <form id="send-form" class="send-form">
+                    <div class="recipient-row">
+                        <label>To<input id="message-to" type="tel" required placeholder="+E.164 number" /></label>
+                        <label>From<input id="message-from" type="tel" required /></label>
+                    </div>
+                    <label>Message<textarea id="message-body" rows="3" maxlength="1600" placeholder="Text message (optional with an attachment)"></textarea></label>
+                    <div class="attachment-row">
+                        <label>Attachment (MMS)<input id="message-file" type="file" accept="image/jpeg,image/png,image/gif,application/pdf,text/plain,audio/mpeg,audio/x-wav,audio/wav,video/mp4,text/vcard,text/x-vcard" /></label>
+                        <span id="file-limit" class="hint">Up to 1 MB. JPEG, PNG, GIF, PDF, text, MP3/WAV, MP4, or vCard.</span>
+                    </div>
+                    <div class="send-actions">
+                        <span id="send-error" class="error" role="alert"></span>
+                        <button id="send-button" type="submit">Send</button>
+                    </div>
+                </form>
+            </section>
+        </main>
+
+        <details class="integration-settings">
+            <summary>VoiceML callback configuration</summary>
+            <label for="webhook-url">Inbound message and delivery callback URL</label>
+            <div class="callback-row">
+                <input id="webhook-url" readonly />
+                <button id="copy-webhook" type="button">Copy</button>
+            </div>
+            <p class="hint">Configure this URL for the VoiceML number’s inbound SMS webhook and for outbound Messages’ StatusCallback.</p>
+        </details>
+        <script type="module" src="/src/messages.js"></script>
+    </body>
+</html>
