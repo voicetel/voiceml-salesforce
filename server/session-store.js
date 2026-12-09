@@ -1,218 +1,217 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { HttpError } from './http.js';
 
-function hash(value) {
-    return createHash('sha256').update(value).digest();
+// A session may act only on this many of the Voice Calls it created, the newest first.
+const OWNED_LIMIT = 200;
+// A busy agent costs one activity write per interval, not one per request.
+const ACTIVITY_INTERVAL_MS = 30000;
+// What a session may record that it created.
+export const VOICE_CALL = 'voiceCall';
+export const VENDOR_CALL_KEY = 'vendorCallKey';
+
+function digest(value) {
+    return createHash('sha256').update(value || '').digest();
+}
+
+function key(value) {
+    return digest(value).toString('hex');
 }
 
 function token() {
     return randomBytes(32).toString('base64url');
 }
 
-function safeEqual(left, right) {
-    const leftHash = hash(left || '');
-    const rightHash = hash(right || '');
-    return timingSafeEqual(leftHash, rightHash);
-}
-
-function key(value) {
-    return hash(value || '').toString('hex');
-}
-
+// Sessions and the grants they mint are kept in the state database, so they
+// outlive a connector restart. Each is looked up by the hash of its token and
+// expires on its own.
 export class SessionStore {
-    constructor({ ttlSeconds = 28800, now = () => Date.now() } = {}) {
+    constructor({ state, ttlSeconds = 28800, now = () => Date.now() } = {}) {
+        if (!state) {
+            throw new Error('SessionStore needs the state database');
+        }
+        this.state = state;
         this.ttlSeconds = ttlSeconds;
         this.now = now;
-        this.sessions = new Map();
-        // Event-stream and webhook tokens are looked up by their hash, so a
-        // lookup costs the same however many sessions are active.
-        this.byEventStream = new Map();
-        this.byWebhook = new Map();
-        this.recordingGrants = new Map();
-        // Grants sharing a lifetime expire in creation order, so each lifetime
-        // has its own queue and pruning only ever looks at the front of one.
-        this.grantBuckets = new Map();
-        this.reusableGrants = new Map();
+        this.activity = new Map();
     }
 
-    #prune() {
-        const time = this.now();
-        for (const [sessionKey, session] of this.sessions) {
-            if (session.expiresAt <= time) {
-                this.#forgetSession(sessionKey);
-            }
-        }
-        for (const bucket of this.grantBuckets.values()) {
-            for (;;) {
-                const key = bucket.keys[bucket.cursor];
-                if (key === undefined) {
-                    break;
-                }
-                const grant = this.recordingGrants.get(key);
-                // A gap is a grant that was released early; step over it.
-                if (grant && grant.expiresAt > time) {
-                    break;
-                }
-                if (grant) {
-                    this.#forgetGrant(key);
-                }
-                bucket.cursor += 1;
-            }
-            if (bucket.cursor > bucket.keys.length / 2) {
-                bucket.keys = bucket.keys.slice(bucket.cursor);
-                bucket.cursor = 0;
-            }
-        }
-    }
-
-    #forgetSession(sessionKey) {
-        const session = this.sessions.get(sessionKey);
-        this.sessions.delete(sessionKey);
-        if (session) {
-            this.byEventStream.delete(key(session.eventStreamToken));
-            this.byWebhook.delete(key(session.webhookId));
-        }
-    }
-
-    #forgetGrant(key) {
-        const grant = this.recordingGrants.get(key);
-        this.recordingGrants.delete(key);
-        if (grant?.reuseKey && this.reusableGrants.get(grant.reuseKey) === key) {
-            this.reusableGrants.delete(grant.reuseKey);
-        }
-    }
-
-    create({ accountSid, apiKey, baseUrl }) {
-        this.#prune();
+    // The returned session is what the agent is given: never the API key.
+    async create({ accountSid, apiKey, baseUrl }, { ttlSeconds = this.ttlSeconds } = {}) {
         const sessionToken = token();
         const csrfToken = token();
         const eventStreamToken = token();
         const webhookId = token();
-        const expiresAt = this.now() + this.ttlSeconds * 1000;
+        const time = this.now();
+        const expiresAt = time + ttlSeconds * 1000;
         const sessionKey = key(sessionToken);
-        this.sessions.set(sessionKey, {
-            sessionToken,
+        await this.state.transaction(() => this.state.run(
+            'INSERT INTO sessions (key, stream_key, webhook_key, account_sid, base_url, csrf_hash, value, last_active_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            sessionKey,
+            key(eventStreamToken),
+            key(webhookId),
             accountSid,
-            apiKey,
             baseUrl,
-            csrfToken,
-            eventStreamToken,
-            webhookId,
+            key(csrfToken),
+            // Sealed together: whoever opens the database holds no token and no tenant key.
+            this.state.seal({ sessionToken, apiKey, eventStreamToken, webhookId }),
+            time,
             expiresAt,
-            // Salesforce Voice Call records this session created; it may act only on these.
-            voiceCallIds: new Set(),
-            vendorCallKeys: new Set(),
-        });
-        this.byEventStream.set(key(eventStreamToken), sessionKey);
-        this.byWebhook.set(key(webhookId), sessionKey);
-        return { sessionToken, csrfToken, eventStreamToken, webhookId, expiresAt, accountSid, baseUrl };
+        ));
+        this.activity.set(sessionKey, time);
+        return { sessionToken, csrfToken, eventStreamToken, webhookId, accountSid, baseUrl, expiresAt };
     }
 
-    get(sessionToken, csrfToken) {
-        this.#prune();
-        const session = this.sessions.get(hash(sessionToken || '').toString('hex'));
-        if (!session || !safeEqual(session.csrfToken, csrfToken)) {
+    async get(sessionToken, csrfToken) {
+        const row = await this.#row('key', key(sessionToken));
+        if (!row || !timingSafeEqual(digest(csrfToken), Buffer.from(row.csrf_hash, 'hex'))) {
             throw new HttpError(401, 'VoiceML session is missing, invalid, or expired', { code: 'SESSION_REQUIRED' });
         }
-        return session;
+        return this.#session(row);
     }
 
-    // Returns the session behind a bearer token, or null once it has expired or
-    // been destroyed. No CSRF check: this is for server-side lookups, not requests.
-    getByToken(sessionToken) {
-        this.#prune();
-        return this.sessions.get(hash(sessionToken || '').toString('hex')) || null;
+    // The session behind a bearer token, or null once it has expired or been
+    // destroyed. No CSRF check: this is for server-side lookups, not requests.
+    async getByToken(sessionToken) {
+        return this.#optional(await this.#row('key', key(sessionToken)));
     }
 
-    activeCount() {
-        this.#prune();
-        return this.sessions.size;
+    async getByKey(sessionKey) {
+        return this.#optional(await this.#row('key', sessionKey));
     }
 
-    #byIndex(index, token, field) {
-        const session = this.sessions.get(index.get(key(token)));
-        return session && safeEqual(session[field], token) ? session : null;
-    }
-
-    getByEventStream(eventStreamToken) {
-        this.#prune();
-        const session = this.#byIndex(this.byEventStream, eventStreamToken, 'eventStreamToken');
-        if (session) {
-            return session;
+    async getByEventStream(eventStreamToken) {
+        const row = await this.#row('stream_key', key(eventStreamToken));
+        if (row) {
+            return this.#session(row);
         }
         throw new HttpError(403, 'Event stream is invalid or expired', { code: 'EVENT_STREAM_INVALID' });
     }
 
-    getByWebhookId(webhookId) {
-        this.#prune();
-        const session = this.#byIndex(this.byWebhook, webhookId, 'webhookId');
-        if (session) {
-            return session;
+    async getByWebhookId(webhookId) {
+        const row = await this.#row('webhook_key', key(webhookId));
+        if (row) {
+            return this.#session(row);
         }
         throw new HttpError(404, 'VoiceML webhook was not found', { code: 'WEBHOOK_NOT_FOUND' });
     }
 
-    destroy(sessionToken) {
-        const sessionKey = hash(sessionToken || '').toString('hex');
-        this.#forgetSession(sessionKey);
-        // Carrier media links already handed out keep working until they expire.
-        // Everything else the session owned is released now.
-        for (const [key, grant] of this.recordingGrants) {
-            if (grant.sessionKey === sessionKey && grant.revokable !== false) {
-                this.#forgetGrant(key);
-            }
+    async activeCount() {
+        return (await this.state.get('SELECT COUNT(*) AS count FROM sessions WHERE expires_at > ?', this.now())).count;
+    }
+
+    // Every live session, the most recently active first.
+    async liveSessions() {
+        const rows = await this.state.all('SELECT * FROM sessions WHERE expires_at > ? ORDER BY last_active_at DESC', this.now());
+        return rows.map((row) => this.#session(row));
+    }
+
+    // Records that the agent is active, at most once per interval.
+    async touch(sessionKey) {
+        const time = this.now();
+        if (time - (this.activity.get(sessionKey) ?? -Infinity) < ACTIVITY_INTERVAL_MS) {
+            return false;
         }
+        this.activity.set(sessionKey, time);
+        await this.state.run('UPDATE sessions SET last_active_at = ? WHERE key = ?', time, sessionKey);
+        return true;
+    }
+
+    // Remembers what the session created, so it may act on it after a restart too.
+    async own(session, kind, value) {
+        await this.state.transaction(async () => {
+            await this.state.run(
+                'INSERT INTO session_owned (session_key, kind, value, position) VALUES (?, ?, ?, ?) ON CONFLICT (session_key, kind, value) DO NOTHING',
+                session.key,
+                kind,
+                value,
+                await this.state.counter('owned'),
+            );
+            const owned = await this.state.all('SELECT value FROM session_owned WHERE session_key = ? AND kind = ? ORDER BY position DESC', session.key, kind);
+            for (const { value: stale } of owned.slice(OWNED_LIMIT)) {
+                await this.state.run('DELETE FROM session_owned WHERE session_key = ? AND kind = ? AND value = ?', session.key, kind, stale);
+            }
+        });
+    }
+
+    async owns(session, kind, value) {
+        return Boolean(await this.state.get('SELECT 1 FROM session_owned WHERE session_key = ? AND kind = ? AND value = ?', session.key, kind, value));
+    }
+
+    async destroy(sessionToken) {
+        const sessionKey = key(sessionToken || '');
+        await this.state.transaction(async () => {
+            // Carrier media links already handed out keep working until they expire.
+            await this.state.run('DELETE FROM grants WHERE session_key = ? AND revokable = 1', sessionKey);
+            await this.state.forgetSession(sessionKey);
+        });
+        this.activity.delete(sessionKey);
     }
 
     // `extra` may carry `kind`, `revokable` and `reuseKey`. A reusable grant is
     // returned again while it lives, so repeatedly listing a conversation does
     // not mint a fresh grant for every attachment each time.
-    createRecordingGrant(sessionToken, session, recordingSid, callId, ttlSeconds, extra = {}) {
-        this.#prune();
-        const sessionKey = hash(sessionToken || '').toString('hex');
+    async createRecordingGrant(sessionToken, session, recordingSid, callId, ttlSeconds, extra = {}) {
+        const sessionKey = key(sessionToken || '');
         const reuseKey = extra.reuseKey ? `${sessionKey}:${extra.reuseKey}` : null;
-        if (reuseKey) {
-            const existingKey = this.reusableGrants.get(reuseKey);
-            const existing = existingKey ? this.recordingGrants.get(existingKey) : null;
-            if (existing) {
-                return { id: existing.id, expiresAt: existing.expiresAt };
+        const time = this.now();
+        const expiresAt = time + ttlSeconds * 1000;
+        return this.state.transaction(async () => {
+            if (reuseKey) {
+                const existing = await this.state.get('SELECT expires_at, value FROM grants WHERE reuse_hash = ? AND expires_at > ?', key(reuseKey), time);
+                if (existing) {
+                    return { id: this.state.open(existing.value).id, expiresAt: existing.expires_at };
+                }
             }
-        }
-        const id = token();
-        const key = hash(id).toString('hex');
-        const expiresAt = this.now() + ttlSeconds * 1000;
-        // Carrier media is served from disk and needs no credentials; only grants
-        // that fetch from VoiceML on demand carry them.
-        const credentials = extra.kind === 'upload'
-            ? {}
-            : { accountSid: session.accountSid, apiKey: session.apiKey, baseUrl: session.baseUrl };
-        this.recordingGrants.set(key, {
-            ...credentials,
-            id,
-            recordingSid,
-            callId,
-            expiresAt,
-            ttlSeconds,
-            sessionKey,
-            reuseKey,
-            ...extra,
+            const id = token();
+            // Carrier media is served from disk and needs no credentials; only grants
+            // that fetch from VoiceML on demand carry them.
+            const credentials = extra.kind === 'upload'
+                ? {}
+                : { accountSid: session.accountSid, apiKey: session.apiKey, baseUrl: session.baseUrl };
+            await this.state.run(
+                'INSERT INTO grants (key, session_key, kind, reuse_hash, revokable, ttl_seconds, expires_at, value) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                key(id),
+                sessionKey,
+                extra.kind || 'recording',
+                reuseKey ? key(reuseKey) : null,
+                extra.revokable === false ? 0 : 1,
+                ttlSeconds,
+                expiresAt,
+                this.state.seal({ ...credentials, id, recordingSid, callId, expiresAt, ttlSeconds, sessionKey, reuseKey, ...extra }),
+            );
+            return { id, expiresAt };
         });
-        if (!this.grantBuckets.has(ttlSeconds)) {
-            this.grantBuckets.set(ttlSeconds, { keys: [], cursor: 0 });
-        }
-        this.grantBuckets.get(ttlSeconds).keys.push(key);
-        if (reuseKey) {
-            this.reusableGrants.set(reuseKey, key);
-        }
-        return { id, expiresAt };
     }
 
-    getRecordingGrant(id) {
-        this.#prune();
-        const grant = this.recordingGrants.get(hash(id || '').toString('hex'));
-        if (!grant) {
+    async getRecordingGrant(id) {
+        const row = await this.state.get('SELECT revokable, value FROM grants WHERE key = ? AND expires_at > ?', key(id || ''), this.now());
+        if (!row) {
             throw new HttpError(403, 'Recording link is invalid or expired', { code: 'RECORDING_LINK_INVALID' });
         }
-        return grant;
+        return { ...this.state.open(row.value), revokable: Boolean(row.revokable) };
+    }
+
+    // Grants that have not expired, whether or not the sweep has run since.
+    async grantCount() {
+        return (await this.state.get('SELECT COUNT(*) AS count FROM grants WHERE expires_at > ?', this.now())).count;
+    }
+
+    async #row(column, value) {
+        return this.state.get(`SELECT * FROM sessions WHERE ${column} = ? AND expires_at > ?`, value, this.now());
+    }
+
+    #optional(row) {
+        return row ? this.#session(row) : null;
+    }
+
+    #session(row) {
+        return {
+            ...this.state.open(row.value),
+            key: row.key,
+            accountSid: row.account_sid,
+            baseUrl: row.base_url,
+            expiresAt: row.expires_at,
+            lastActiveAt: row.last_active_at,
+        };
     }
 }

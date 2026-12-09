@@ -1,47 +1,79 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SfdcConversationStore } from '../server/sfdc-conversation-store.js';
+import { testState } from './helpers.js';
+
+const CORRELATION = { entryId: 'e1', conversationIdentifier: 'conv-1', workItemId: 'work-1', direction: 'outbound-api' };
 
 describe('Salesforce conversation correlation store', () => {
-    it('indexes a correlation three ways and drops it once it is stale', () => {
-        let time = 1000;
-        const store = new SfdcConversationStore({ now: () => time });
-        store.correlate('SM1', { entryId: 'e1', conversationIdentifier: 'conv-1', workItemId: 'work-1', direction: 'outbound-api' });
-        expect(store.bySid('SM1').entryId).toBe('e1');
-        expect(store.byConversationId('conv-1').workItemId).toBe('work-1');
-        expect(store.byWorkItemId('work-1').messageSid).toBe('SM1');
+    let state;
+    let store;
+    let time;
+    beforeEach(async () => {
+        state = await testState();
+        time = 1000;
+        store = new SfdcConversationStore({ state, now: () => time });
+    });
+    afterEach(async () => {
+        await state.close();
+    });
+
+    it('indexes a correlation three ways and drops it once it is stale', async () => {
+        await store.correlate('SM1', CORRELATION);
+        expect((await store.bySid('SM1')).entryId).toBe('e1');
+        expect((await store.byConversationId('conv-1')).workItemId).toBe('work-1');
+        expect((await store.byWorkItemId('work-1')).messageSid).toBe('SM1');
 
         time += 60 * 60 * 1000;
-        expect(store.prune({ maxAgeMs: 24 * 60 * 60 * 1000 })).toBe(0);
+        expect(await store.prune()).toBe(0);
         // Touched again, so it lives on.
-        store.correlate('SM1', { entryId: 'e1', conversationIdentifier: 'conv-1', workItemId: 'work-1', direction: 'outbound-api' });
+        await store.correlate('SM1', CORRELATION);
         time += 23 * 60 * 60 * 1000;
-        expect(store.prune({ maxAgeMs: 24 * 60 * 60 * 1000 })).toBe(0);
+        expect(await store.prune()).toBe(0);
 
         time += 2 * 60 * 60 * 1000;
-        expect(store.prune({ maxAgeMs: 24 * 60 * 60 * 1000 })).toBe(3);
-        expect(store.bySid('SM1')).toBeNull();
-        expect(store.byConversation.size).toBe(0);
-        expect(store.byWorkItem.size).toBe(0);
+        // Past its time, every lookup forgets it whether or not the sweep has run.
+        expect(await store.bySid('SM1')).toBeNull();
+        expect(await store.byConversationId('conv-1')).toBeNull();
+        expect(await store.byWorkItemId('work-1')).toBeNull();
+        expect(await store.prune()).toBe(1);
+        expect(await state.all('SELECT message_sid FROM correlations')).toEqual([]);
     });
 
-    it('caps the seen-event set', () => {
-        const store = new SfdcConversationStore();
-        for (let index = 0; index < 10005; index += 1) {
-            store.markSeen(`event-${index}`);
-        }
-        expect(store.seenEvents.size).toBe(10000);
-        expect(store.seen('event-0')).toBe(false);
-        expect(store.seen('event-10004')).toBe(true);
-        expect(store.markSeen('event-10004')).toBe(false);
+    it('answers a conversation or work item with the message handled last', async () => {
+        await store.correlate('SM1', CORRELATION);
+        await store.correlate('SM2', { ...CORRELATION, entryId: 'e2' });
+        expect((await store.byConversationId('conv-1')).messageSid).toBe('SM2');
+        expect((await store.byWorkItemId('work-1')).messageSid).toBe('SM2');
+        await store.correlate('SM1', { ...CORRELATION, agentWorkId: 'aw-1' });
+        expect(await store.byWorkItemId('work-1')).toMatchObject({ messageSid: 'SM1', agentWorkId: 'aw-1' });
+        expect(await store.byConversationId('none')).toBeNull();
+        expect(await store.byWorkItemId('none')).toBeNull();
     });
 
-    it('forgets seen markers once they are stale, on its own clock', () => {
-        let time = 1000;
-        const store = new SfdcConversationStore({ now: () => time });
-        store.markSeen('event-1');
-        expect(store.seenEvents.get('event-1')).toBe(1000);
+    it('keeps every seen marker for a day, instead of a fixed number of them', async () => {
+        await state.transaction(async () => {
+            for (let index = 0; index < 10005; index += 1) {
+                expect(await store.markSeen(`event-${index}`)).toBe(true);
+            }
+        });
+        expect(await store.seen('event-0')).toBe(true);
+        expect(await store.seen('event-10004')).toBe(true);
+        expect(await store.markSeen('event-10004')).toBe(false);
+        expect(await store.markSeen('')).toBe(false);
         time += 25 * 60 * 60 * 1000;
-        store.prune();
-        expect(store.seen('event-1')).toBe(false);
+        expect(await store.seen('event-10004')).toBe(false);
+        expect(await store.prune()).toBe(10005);
+    });
+
+    it('lets a work item be claimed once, until the claim is given up or expires', async () => {
+        expect(await store.claimWorkItem('work-1')).toBe(true);
+        expect(await store.claimWorkItem('work-1')).toBe(false);
+        await store.setAgentWorkId('work-1', 'aw-1');
+        await store.releaseWorkItem('work-1');
+        expect(await store.claimWorkItem('work-1')).toBe(true);
+        time += 25 * 60 * 60 * 1000;
+        expect(await store.claimWorkItem('work-2')).toBe(true);
+        expect(await store.prune()).toBeGreaterThanOrEqual(1);
+        expect(await store.claimWorkItem('work-1')).toBe(true);
     });
 });

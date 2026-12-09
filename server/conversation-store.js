@@ -4,6 +4,9 @@ import { HttpError } from './http.js';
 const STOP_WORDS = new Set(['STOP', 'UNSUBSCRIBE', 'END', 'QUIT', 'STOPALL', 'REVOKE', 'OPTOUT', 'CANCEL']);
 const START_WORDS = new Set(['START', 'UNSTOP', 'YES']);
 const HELP_WORDS = new Set(['HELP', 'INFO']);
+// Opt-out state is a cache of what VoiceML enforces on every send, so it is
+// kept for a day and then read from the platform again.
+const OPT_OUT_TTL_MS = 24 * 60 * 60 * 1000;
 
 export function optOutAction(body) {
     const keyword = String(body || '').trim().toUpperCase();
@@ -13,8 +16,8 @@ export function optOutAction(body) {
     return '';
 }
 
-function sessionKey(token) {
-    return createHash('sha256').update(token || '').digest('hex');
+function key(value) {
+    return createHash('sha256').update(value || '').digest('hex');
 }
 
 // Stores one canonical form. VoiceML reports RFC 1123 dates while live events
@@ -39,103 +42,115 @@ function normalizeMedia(media, index) {
     };
 }
 
+// Each agent's message threads, the receipts that arrived before their message
+// did, and the account's opt-out state. Kept in the state database and sealed
+// there: a thread holds message bodies and phone numbers.
 export class ConversationStore {
-    constructor({ now = () => new Date() } = {}) {
+    constructor({ state, now = () => new Date() } = {}) {
+        if (!state) {
+            throw new Error('ConversationStore needs the state database');
+        }
+        this.state = state;
         this.now = now;
-        this.conversations = new Map();
-        this.messages = new Map();
-        this.messageIndex = new Map();
-        this.pendingStatuses = new Map();
-        this.optOuts = new Map();
-        this.accounts = new Map();
-        this.lastSeen = new Map();
     }
 
-    bind(sessionToken, accountSid) {
-        this.accounts.set(sessionToken, accountSid);
-        this.lastSeen.set(sessionToken, this.now().getTime());
+    async upsert(sessionToken, input, { direction = 'outbound-api', status = 'queued', now = this.now } = {}) {
+        // One unit: a receipt racing the message it belongs to is either merged
+        // here or left waiting for the next upsert, never lost between the two.
+        return this.state.transaction(() => this.#upsert(key(sessionToken), input, { direction, status, now }));
     }
 
-    // Drops the threads of sessions idle for longer than maxIdleMs, which is how
-    // a session that expired without a logout is reclaimed.
-    sweep({ maxIdleMs, now = this.now() } = {}) {
-        if (!(maxIdleMs > 0)) {
-            return 0;
-        }
-        const cutoff = now.getTime() - maxIdleMs;
-        let dropped = 0;
-        for (const [sessionToken, seenAt] of this.lastSeen) {
-            if (seenAt > cutoff) {
-                continue;
+    async applyStatus(sessionToken, input) {
+        return this.state.transaction(async () => {
+            const streamKey = key(sessionToken);
+            const previous = await this.#message(streamKey, input.sid);
+            if (!previous) {
+                // The receipt arrived before the send did: keep it until then.
+                await this.state.run(
+                    'INSERT INTO pending_statuses (stream_key, sid, value) VALUES (?, ?, ?) ON CONFLICT (stream_key, sid) DO UPDATE SET value = EXCLUDED.value',
+                    streamKey,
+                    input.sid,
+                    this.state.seal(input),
+                );
+                return null;
             }
-            this.clear(sessionToken);
-            dropped += 1;
+            return this.#upsert(streamKey, {
+                ...previous,
+                status: input.status || previous.status,
+                error_code: input.error_code ?? input.errorCode ?? previous.errorCode,
+                error_message: input.error_message || input.errorMessage || previous.errorMessage,
+                date_updated: input.date_updated || input.dateUpdated || this.now().toISOString(),
+                date_sent: input.date_sent || input.dateSent || previous.dateSent,
+            });
+        });
+    }
+
+    async get(sessionToken, sid) {
+        return this.#message(key(sessionToken), sid);
+    }
+
+    async list(sessionToken, { contact, limit = 50 } = {}) {
+        const threads = new Map();
+        for (const row of await this.state.all('SELECT position, value FROM threads WHERE stream_key = ? ORDER BY first_seen', key(sessionToken))) {
+            const message = this.state.open(row.value);
+            if (!threads.has(message.contact)) {
+                threads.set(message.contact, { contact: message.contact, messages: [], lastActivity: null, position: -1 });
+            }
+            const thread = threads.get(message.contact);
+            thread.messages.push(message);
+            // A thread is as recent as the message handled into it last.
+            if (row.position > thread.position) {
+                thread.lastActivity = message.dateUpdated;
+                thread.position = row.position;
+            }
         }
-        return dropped;
+        return [...threads.values()]
+            .filter((thread) => !contact || thread.contact === contact)
+            .map((thread) => ({
+                contact: thread.contact,
+                lastActivity: thread.lastActivity,
+                messages: thread.messages
+                    .sort((left, right) => left.dateCreated.localeCompare(right.dateCreated))
+                    .slice(-limit),
+            }))
+            .sort((left, right) => (right.lastActivity || '').localeCompare(left.lastActivity || ''));
     }
 
-    #index(sessionToken) {
-        const key = sessionKey(sessionToken);
-        if (!this.messageIndex.has(key)) {
-            this.messageIndex.set(key, new Map());
-        }
-        return this.messageIndex.get(key);
+    async isOptedOut(sessionToken, from, to) {
+        const row = await this.state.get('SELECT opted_out FROM opt_outs WHERE key_hash = ? AND expires_at > ?', await this.#optOutKey(key(sessionToken), from, to), this.now().getTime());
+        return row?.opted_out === 1;
     }
 
-    #messages(sessionToken) {
-        const key = sessionKey(sessionToken);
-        if (!this.messages.has(key)) {
-            this.messages.set(key, new Map());
-        }
-        return this.messages.get(key);
-    }
-
-    #conversation(sessionToken, contact) {
-        const messages = this.#messages(sessionToken);
-        if (!messages.has(contact)) {
-            messages.set(contact, { contact, messages: [], lastActivity: null });
-        }
-        return messages.get(contact);
-    }
-
-    #optOutKey(sessionToken, from, to) {
-        return `${this.accounts.get(sessionToken) || sessionKey(sessionToken)}:${from}:${to}`;
-    }
-
-    isOptedOut(sessionToken, from, to) {
-        return this.optOuts.get(this.#optOutKey(sessionToken, from, to)) === true;
-    }
-
-    assertCanSend(sessionToken, from, to) {
-        if (this.isOptedOut(sessionToken, from, to)) {
+    async assertCanSend(sessionToken, from, to) {
+        if (await this.isOptedOut(sessionToken, from, to)) {
             throw new HttpError(400, 'Attempt to send to unsubscribed recipient', { code: 21610 });
         }
     }
 
-    #applyOptOut(sessionToken, from, to, action) {
-        if (action === 'STOP') {
-            this.optOuts.set(this.#optOutKey(sessionToken, from, to), true);
-        } else if (action === 'START') {
-            this.optOuts.set(this.#optOutKey(sessionToken, from, to), false);
-        }
+    // Forgets the agent's threads. Opt-out state belongs to the account and stays.
+    async clear(sessionToken) {
+        const streamKey = key(sessionToken);
+        await this.state.transaction(async () => {
+            await this.state.run('DELETE FROM threads WHERE stream_key = ?', streamKey);
+            await this.state.run('DELETE FROM pending_statuses WHERE stream_key = ?', streamKey);
+        });
     }
 
-    upsert(sessionToken, input, { direction = 'outbound-api', status = 'queued', now = this.now } = {}) {
+    async #upsert(streamKey, input, { direction = 'outbound-api', status = 'queued', now = this.now } = {}) {
         const sid = input.sid;
         if (!sid) {
             throw new HttpError(400, 'MessageSid is required', { code: 'MESSAGE_SID_REQUIRED' });
         }
         const inbound = (input.direction || direction) === 'inbound';
         const contact = inbound ? input.from : input.to;
-        const conversation = this.#conversation(sessionToken, contact);
-        const index = this.#index(sessionToken);
-        const previous = index.get(sid);
-        const pendingKey = sessionKey(sessionToken);
-        const pending = this.pendingStatuses.get(pendingKey)?.get(sid);
+        const time = now();
+        const [stored, pendingRow] = await Promise.all([
+            this.state.get('SELECT first_seen, value FROM threads WHERE stream_key = ? AND sid = ?', streamKey, sid),
+            this.state.get('SELECT value FROM pending_statuses WHERE stream_key = ? AND sid = ?', streamKey, sid),
+        ]);
+        const previous = stored ? this.state.open(stored.value) : null;
+        const pending = pendingRow ? this.state.open(pendingRow.value) : null;
         const action = optOutAction(input.body);
-        if (inbound && action) {
-            this.#applyOptOut(sessionToken, input.to, input.from, action);
-        }
         const message = {
             ...pending,
             ...previous,
@@ -165,62 +180,42 @@ export class ConversationStore {
             message.dateSent = pending.date_sent || pending.dateSent || message.dateSent;
         }
         message.numMedia = Math.max(message.numMedia, message.media.length);
-        if (!previous) {
-            conversation.messages.push(sid);
+        if (inbound && action) {
+            await this.#applyOptOut(streamKey, input.to, input.from, action, time.getTime());
         }
-        conversation.lastActivity = message.dateUpdated;
-        index.set(sid, message);
-        this.pendingStatuses.get(pendingKey)?.delete(sid);
+        await this.state.run(
+            'INSERT INTO threads (stream_key, sid, position, first_seen, value) VALUES (?, ?, ?, ?, ?) ON CONFLICT (stream_key, sid) DO UPDATE SET position = EXCLUDED.position, value = EXCLUDED.value',
+            streamKey,
+            sid,
+            await this.state.counter('thread'),
+            stored?.first_seen ?? time.getTime(),
+            this.state.seal(message),
+        );
+        if (pendingRow) {
+            await this.state.run('DELETE FROM pending_statuses WHERE stream_key = ? AND sid = ?', streamKey, sid);
+        }
         return message;
     }
 
-    applyStatus(sessionToken, input) {
-        const index = this.#index(sessionToken);
-        const sid = input.sid;
-        const previous = index.get(sid);
-        if (!previous) {
-            const key = sessionKey(sessionToken);
-            if (!this.pendingStatuses.has(key)) {
-                this.pendingStatuses.set(key, new Map());
-            }
-            this.pendingStatuses.get(key).set(sid, input);
-            return null;
-        }
-        return this.upsert(sessionToken, {
-            ...previous,
-            status: input.status || previous.status,
-            error_code: input.error_code ?? input.errorCode ?? previous.errorCode,
-            error_message: input.error_message || input.errorMessage || previous.errorMessage,
-            date_updated: input.date_updated || input.dateUpdated || this.now().toISOString(),
-            date_sent: input.date_sent || input.dateSent || previous.dateSent,
-        });
+    async #message(streamKey, sid) {
+        const row = await this.state.get('SELECT value FROM threads WHERE stream_key = ? AND sid = ?', streamKey, sid);
+        return row ? this.state.open(row.value) : null;
     }
 
-    get(sessionToken, sid) {
-        return this.#index(sessionToken).get(sid) || null;
+    // Scoped to the account when the session is known, so one agent's STOP
+    // holds for every agent of that account.
+    async #optOutKey(streamKey, from, to) {
+        const session = await this.state.get('SELECT account_sid FROM sessions WHERE stream_key = ?', streamKey);
+        return key(`${session?.account_sid || streamKey}:${from}:${to}`);
     }
 
-    list(sessionToken, { contact, limit = 50 } = {}) {
-        const messages = this.#messages(sessionToken);
-        const index = this.#index(sessionToken);
-        const conversations = [...messages.values()]
-            .filter((conversation) => !contact || conversation.contact === contact)
-            .map((conversation) => ({
-                ...conversation,
-                messages: conversation.messages
-                    .map((sid) => index.get(sid))
-                    .sort((left, right) => left.dateCreated.localeCompare(right.dateCreated))
-                    .slice(-limit),
-            }))
-            .sort((left, right) => (right.lastActivity || '').localeCompare(left.lastActivity || ''));
-        return conversations;
-    }
-
-    clear(sessionToken) {
-        this.messages.delete(sessionKey(sessionToken));
-        this.messageIndex.delete(sessionKey(sessionToken));
-        this.pendingStatuses.delete(sessionKey(sessionToken));
-        this.accounts.delete(sessionToken);
-        this.lastSeen.delete(sessionToken);
+    async #applyOptOut(streamKey, from, to, action, time) {
+        await this.state.run(
+            'INSERT INTO opt_outs (key_hash, opted_out, updated_at, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (key_hash) DO UPDATE SET opted_out = EXCLUDED.opted_out, updated_at = EXCLUDED.updated_at, expires_at = EXCLUDED.expires_at',
+            await this.#optOutKey(streamKey, from, to),
+            action === 'STOP' ? 1 : 0,
+            time,
+            time + OPT_OUT_TTL_MS,
+        );
     }
 }

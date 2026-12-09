@@ -7,7 +7,7 @@ import { ConversationStore } from '../server/conversation-store.js';
 import { EventHub } from '../server/event-hub.js';
 import { MediaService } from '../server/media-service.js';
 import { SessionStore } from '../server/session-store.js';
-import { appConfig, CALLER_ID, CUSTOMER_NUMBER, sessionCredentials } from './helpers.js';
+import { appConfig, CALLER_ID, CUSTOMER_NUMBER, sessionCredentials, testState } from './helpers.js';
 
 const BASE = 'https://voiceml.voicetel.com';
 const LIST = `/2010-04-01/Accounts/AC11111111111111111111111111111111/Messages.json`;
@@ -29,6 +29,7 @@ describe('connector message lifecycle', () => {
     let directory;
     let server;
     let baseUrl;
+    let state;
     let sessionStore;
     let session;
     let conversationStore;
@@ -38,10 +39,11 @@ describe('connector message lifecycle', () => {
 
     beforeEach(async () => {
         directory = await mkdtemp(path.join(tmpdir(), 'voiceml-lifecycle-'));
-        sessionStore = new SessionStore();
-        session = sessionStore.create(sessionCredentials());
-        conversationStore = new ConversationStore();
-        eventHub = new EventHub();
+        state = await testState();
+        sessionStore = new SessionStore({ state });
+        session = await sessionStore.create(sessionCredentials());
+        conversationStore = new ConversationStore({ state });
+        eventHub = new EventHub({ state });
         voicemlClient = {
             validateBaseUrl: (value) => value,
             listMessages: vi.fn(async () => ({ messages: [] })),
@@ -53,11 +55,13 @@ describe('connector message lifecycle', () => {
         };
         app = createApp({
             config: appConfig({ mediaStorageDir: directory }),
+            state,
             sessionStore,
             conversationStore,
             eventHub,
             voicemlClient,
             mediaService: new MediaService({
+                state,
                 directory,
                 maxBytes: 1024,
                 publicBaseUrl: appConfig().publicBaseUrl,
@@ -76,6 +80,7 @@ describe('connector message lifecycle', () => {
     afterEach(async () => {
         server.closeAllConnections();
         await new Promise((resolve) => server.close(resolve));
+        await state.close();
         await rm(directory, { recursive: true, force: true });
     });
 
@@ -137,7 +142,7 @@ describe('connector message lifecycle', () => {
         for (let index = 0; index < 50; index += 1) {
             first ||= (await list())[0].messages[0].media[0].url;
         }
-        expect(sessionStore.recordingGrants.size).toBe(1);
+        expect(await sessionStore.grantCount()).toBe(1);
         expect((await list())[0].messages[0].media[0].url).toBe(first);
     });
 
@@ -193,22 +198,22 @@ describe('connector message lifecycle', () => {
     });
 
     it('sweeps what nothing references any more', async () => {
-        const stale = sessionStore.create({ ...sessionCredentials(), accountSid: 'ACbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' });
-        conversationStore.bind(stale.eventStreamToken, stale.accountSid);
-        conversationStore.upsert(stale.eventStreamToken, { ...row('e', '2026-12-08T12:00:00Z'), type: 'message' });
-        // Idle for longer than the session lifetime, as a session that expired without a logout would be.
-        conversationStore.lastSeen.set(stale.eventStreamToken, Date.now() - 3 * 3600 * 1000);
+        // Signed in three hours ago for a minute, and never logged out.
+        const earlier = new SessionStore({ state, now: () => Date.now() - 3 * 3600 * 1000 });
+        const stale = await earlier.create({ ...sessionCredentials(), accountSid: 'ACbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }, { ttlSeconds: 60 });
+        await conversationStore.upsert(stale.eventStreamToken, { ...row('e', '2026-12-08T12:00:00Z'), type: 'message' });
         // The live session stays within the lifetime.
         await list();
-        eventHub.publish({ eventStreamToken: 'stream-nobody-owns' }, { type: 'recording' });
+        await eventHub.publish({ eventStreamToken: 'stream-nobody-owns' }, { type: 'recording' });
         const old = path.join(directory, 'MEold.jpg');
         await writeFile(old, 'stale upload');
         const past = new Date(Date.now() - 10 * 86400 * 1000);
         await utimes(old, past, past);
 
         expect(await app.locals.maintenance()).toEqual({ swept: 1, dropped: 1, expired: 1 });
-        expect(conversationStore.list(stale.eventStreamToken)).toHaveLength(0);
-        expect(eventHub.pendingEvents.size).toBe(0);
+        expect(await conversationStore.list(stale.eventStreamToken)).toHaveLength(0);
+        expect(await eventHub.pendingCount({ eventStreamToken: 'stream-nobody-owns' })).toBe(0);
+        expect(await state.all('SELECT key FROM sessions')).toEqual([{ key: (await sessionStore.getByToken(session.sessionToken)).key }]);
         await expect(stat(old)).rejects.toThrow();
         // Still recognised: an authenticated request for the live session works.
         expect((await authenticated('/api/session')).status).toBe(200);

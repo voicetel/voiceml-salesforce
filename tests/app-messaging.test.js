@@ -7,7 +7,7 @@ import { createApp } from '../server/app.js';
 import { EventHub } from '../server/event-hub.js';
 import { MediaService } from '../server/media-service.js';
 import { SessionStore } from '../server/session-store.js';
-import { appConfig, CALLER_ID, CUSTOMER_NUMBER, sessionCredentials } from './helpers.js';
+import { appConfig, CALLER_ID, CUSTOMER_NUMBER, sessionCredentials, testState } from './helpers.js';
 
 const OUTBOUND_SID = 'SMaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const INBOUND_SID = 'SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -23,6 +23,7 @@ describe('SMS and MMS HTTP integration', () => {
     let directory;
     let server;
     let baseUrl;
+    let state;
     let sessionStore;
     let session;
     let eventHub;
@@ -30,9 +31,10 @@ describe('SMS and MMS HTTP integration', () => {
 
     beforeEach(async () => {
         directory = await mkdtemp(path.join(tmpdir(), 'voiceml-app-messaging-'));
-        sessionStore = new SessionStore();
-        session = sessionStore.create(sessionCredentials());
-        eventHub = new EventHub();
+        state = await testState();
+        sessionStore = new SessionStore({ state });
+        session = await sessionStore.create(sessionCredentials());
+        eventHub = new EventHub({ state });
         voicemlClient = {
             validateBaseUrl: vi.fn((value) => value),
             validateCredentials: vi.fn(async () => ({})),
@@ -61,10 +63,12 @@ describe('SMS and MMS HTTP integration', () => {
                 mediaMaxBytes: 16,
                 mediaLinkTtlSeconds: 300,
             }),
+            state,
             sessionStore,
             eventHub,
             voicemlClient,
             mediaService: new MediaService({
+                state,
                 directory,
                 maxBytes: 16,
                 publicBaseUrl: appConfig().publicBaseUrl,
@@ -82,6 +86,7 @@ describe('SMS and MMS HTTP integration', () => {
         server.closeAllConnections();
         await new Promise((resolve) => server.close(resolve));
         await rm(directory, { recursive: true, force: true });
+        await state.close();
     });
 
     function authenticated(path, options = {}) {

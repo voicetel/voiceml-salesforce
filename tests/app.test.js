@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import { createApp } from '../server/app.js';
 import { EventHub } from '../server/event-hub.js';
 import { SessionStore } from '../server/session-store.js';
-import { ACCOUNT_SID, appConfig, CALL_SID, RECORDING_SID, sessionCredentials, tenant, VOICE_CALL_ID } from './helpers.js';
+import { ACCOUNT_SID, appConfig, CALL_SID, RECORDING_SID, sessionCredentials, tenant, VOICE_CALL_ID, testState } from './helpers.js';
 
 describe('connector HTTP API', () => {
     let server;
@@ -13,11 +13,13 @@ describe('connector HTTP API', () => {
     let voicemlClient;
     let eventHub;
     let session;
+    let state;
 
     beforeEach(async () => {
-        sessionStore = new SessionStore();
-        eventHub = new EventHub();
-        session = sessionStore.create(sessionCredentials());
+        state = await testState();
+        sessionStore = new SessionStore({ state });
+        eventHub = new EventHub({ state });
+        session = await sessionStore.create(sessionCredentials());
         scvClient = {
             createVoiceCall: vi.fn(async () => ({ data: { voiceCallId: VOICE_CALL_ID }, status: 200 })),
             updateVoiceCall: vi.fn(async () => ({ data: { success: true }, status: 200 })),
@@ -45,6 +47,7 @@ describe('connector HTTP API', () => {
         };
         const app = createApp({
             config: appConfig({ scvAllowedOrgIds: new Set([tenant().orgId]) }),
+            state,
             sessionStore,
             scvClient,
             voicemlClient,
@@ -60,6 +63,7 @@ describe('connector HTTP API', () => {
     afterEach(async () => {
         server.closeAllConnections();
         await new Promise((resolve) => server.close(resolve));
+        await state.close();
     });
 
     function authenticated(path, options = {}) {
@@ -214,15 +218,21 @@ describe('connector HTTP API', () => {
         expect(first.status).toBe(204);
         let delivered = '';
         const deadline = Date.now() + 2000;
-        while (!delivered.includes('event: voiceml') && Date.now() < deadline) {
-            const { value, done } = await reader.read();
+        // Read for a moment past the first event rather than stopping at it.
+        while (Date.now() < deadline - 1500) {
+            const { value, done } = await Promise.race([
+                reader.read(),
+                new Promise((resolve) => setTimeout(() => resolve({ value: undefined, done: false }), 100)),
+            ]);
             if (done) break;
-            delivered += new TextDecoder().decode(value);
+            delivered += new TextDecoder().decode(value || new Uint8Array());
         }
         expect(delivered).toContain('"type":"transcription"');
         expect(delivered).toContain('"text":"hello"');
         expect((await sendCallback()).status).toBe(204);
-        expect(eventHub.seenEvents.size).toBe(1);
+        // The retried callback is kept once, and sent once.
+        expect(await state.all('SELECT seq FROM events')).toEqual([{ seq: 1 }]);
+        expect(delivered.match(/event: voiceml/g)).toHaveLength(1);
         expect((await sendCallback('invalid')).status).toBe(403);
         await reader.cancel();
     });

@@ -6,21 +6,23 @@ import { createApp, RateLimiter } from '../server/app.js';
 import { EventHub } from '../server/event-hub.js';
 import { HttpError } from '../server/http.js';
 import { SessionStore } from '../server/session-store.js';
-import { ACCOUNT_SID, appConfig, CALL_SID, RECORDING_SID, sessionCredentials, tenant } from './helpers.js';
+import { ACCOUNT_SID, appConfig, CALL_SID, RECORDING_SID, sessionCredentials, tenant, testState } from './helpers.js';
 
 const OTHER_ACCOUNT = 'ACbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
 describe('connector access control', () => {
     let server;
     let baseUrl;
+    let state;
     let sessionStore;
     let session;
     let scvClient;
     let voicemlClient;
 
     beforeEach(async () => {
-        sessionStore = new SessionStore();
-        session = sessionStore.create(sessionCredentials());
+        state = await testState();
+        sessionStore = new SessionStore({ state });
+        session = await sessionStore.create(sessionCredentials());
         scvClient = {
             createVoiceCall: vi.fn(async () => ({ data: { voiceCallId: '0LQ1' }, status: 200 })),
             updateVoiceCall: vi.fn(async () => ({ data: { success: true }, status: 200 })),
@@ -36,10 +38,11 @@ describe('connector access control', () => {
     afterEach(async () => {
         server.closeAllConnections();
         await new Promise((resolve) => server.close(resolve));
+        await state.close();
     });
 
     async function start(overrides = {}, turnService = null) {
-        const app = createApp({ config: appConfig(overrides), sessionStore, eventHub: new EventHub(), scvClient, voicemlClient, fetchImpl: vi.fn(), turnService });
+        const app = createApp({ config: appConfig(overrides), state, sessionStore, eventHub: new EventHub({ state }), scvClient, voicemlClient, fetchImpl: vi.fn(), turnService });
         await new Promise((resolve) => {
             server = app.listen(0, '127.0.0.1', resolve);
         });
@@ -185,7 +188,7 @@ describe('connector access control', () => {
         expect(allowed.status).toBe(200);
 
         // Another agent's session cannot act on it.
-        const other = sessionStore.create(sessionCredentials());
+        const other = await sessionStore.create(sessionCredentials());
         const theirs = await fetch(`${baseUrl}/api/scv/voice-calls/0LQ1`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${other.sessionToken}`, 'X-CSRF-Token': other.csrfToken },
@@ -214,7 +217,7 @@ describe('connector access control', () => {
             await writeFile(path.join(directory, '.env'), 'RECORDING_LINK_SECRET=leaked');
             await writeFile(path.join(directory, 'secret.json'), '{"key":"leaked"}');
             await expect((async () => {
-                const unsafe = createApp({ config: appConfig({ distDirectory: directory }), sessionStore, eventHub: new EventHub(), scvClient, voicemlClient, fetchImpl: vi.fn() });
+                const unsafe = createApp({ config: appConfig({ distDirectory: directory }), state, sessionStore, eventHub: new EventHub({ state }), scvClient, voicemlClient, fetchImpl: vi.fn() });
                 return unsafe;
             })()).rejects.toThrow('refusing to serve');
             await rm(path.join(directory, '.env'));

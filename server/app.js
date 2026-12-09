@@ -16,7 +16,7 @@ import { SfdcMessageBridge } from './sfdc-message-bridge.js';
 import { SfdcMessagingClient } from './sfdc-messaging-client.js';
 import { SfdcOAuthClient } from './sfdc-oauth-client.js';
 import { SfdcPubSubClient } from './sfdc-pubsub-client.js';
-import { SessionStore } from './session-store.js';
+import { SessionStore, VENDOR_CALL_KEY, VOICE_CALL } from './session-store.js';
 import { TurnCredentialService } from './turn-credentials.js';
 import { VoiceMLClient } from './voiceml-client.js';
 import { normalizeVoiceMLWebhook, verifyVoiceMLSignature } from './voiceml-events.js';
@@ -24,7 +24,6 @@ import { normalizeVoiceMLWebhook, verifyVoiceMLSignature } from './voiceml-event
 const SYNC_CONCURRENCY = 4;
 const MAX_MEDIA_URLS = 10;
 const VOICE_CALL_UPDATE_FIELD_SET = new Set(VOICE_CALL_UPDATE_FIELDS);
-const OWNED_LIMIT = 200;
 
 // Fixed-window counter per client key, kept in memory and cleared every window.
 export class RateLimiter {
@@ -70,36 +69,26 @@ function newestRecording(list) {
     }).at(-1) || null;
 }
 
-// Bounded record of what a session created, so it can only act on its own.
-function own(set, value) {
-    set.add(value);
-    if (set.size > OWNED_LIMIT) {
-        set.delete(set.values().next().value);
-    }
-}
-
 // Viewable media is either an upload this connector stored itself, looked up by
 // its link and never by anything the caller claims, or media on the account's
 // own VoiceML origin.
-function presentMessage(mediaService, sessionStore, sessionToken, session, message) {
-    return {
-        ...message,
-        media: (message.media || []).map((media) => {
-            let allowed = Boolean(media.sourceUrl && mediaService.originalUpload(media.sourceUrl));
-            if (!allowed && media.sourceUrl) {
-                try {
-                    allowed = new URL(media.sourceUrl).origin === session.baseUrl;
-                } catch {
-                    allowed = false;
-                }
+async function presentMessage(mediaService, sessionStore, sessionToken, session, message) {
+    const media = await Promise.all((message.media || []).map(async (item) => {
+        let allowed = Boolean(item.sourceUrl && await mediaService.originalUpload(item.sourceUrl));
+        if (!allowed && item.sourceUrl) {
+            try {
+                allowed = new URL(item.sourceUrl).origin === session.baseUrl;
+            } catch {
+                allowed = false;
             }
-            return {
-                ...media,
-                allowed,
-                url: allowed ? mediaService.grantForView(sessionToken, session, media, sessionStore) : null,
-            };
-        }),
-    };
+        }
+        return {
+            ...item,
+            allowed,
+            url: allowed ? await mediaService.grantForView(sessionToken, session, item, sessionStore) : null,
+        };
+    }));
+    return { ...message, media };
 }
 
 // VoiceML lists history newest first and points at the next page itself. Only
@@ -214,9 +203,26 @@ function assertSafeDistDirectory(distDirectory) {
 
 export function createApp({
     config,
+    state,
     fetchImpl = globalThis.fetch,
-    sessionStore = new SessionStore({ ttlSeconds: config.sessionTtlSeconds }),
-    scvClient = new ScvClient({
+    sessionStore = null,
+    scvClient = null,
+    voicemlClient = null,
+    eventHub = null,
+    conversationStore = null,
+    mediaService = null,
+    rateLimiter = null,
+    turnService = null,
+} = {}) {
+    if (!config) {
+        throw new Error('config is required');
+    }
+    // Everything the connector must remember across a restart lives here.
+    if (!state) {
+        throw new Error('state is required');
+    }
+    sessionStore ||= new SessionStore({ state, ttlSeconds: config.sessionTtlSeconds });
+    scvClient ||= new ScvClient({
         fetchImpl,
         privateKey: config.scvPrivateKey,
         privateKeyFile: config.scvPrivateKeyFile,
@@ -224,27 +230,23 @@ export function createApp({
         providerName: config.scvProviderName,
         allowInsecureDev: config.scvAllowInsecureDev,
         timeoutMs: config.requestTimeoutMs,
-    }),
-    voicemlClient = new VoiceMLClient({
+    });
+    voicemlClient ||= new VoiceMLClient({
         fetchImpl,
         allowedBaseUrls: config.voicemlAllowedBaseUrls,
         timeoutMs: config.requestTimeoutMs,
-    }),
-    eventHub = new EventHub(),
-    conversationStore = new ConversationStore(),
-    mediaService = new MediaService({
+    });
+    eventHub ||= new EventHub({ state });
+    conversationStore ||= new ConversationStore({ state });
+    mediaService ||= new MediaService({
+        state,
         directory: config.mediaStorageDir,
         maxBytes: config.mediaMaxBytes,
         publicBaseUrl: config.publicBaseUrl,
         secret: config.recordingLinkSecret,
         ttlSeconds: config.mediaLinkTtlSeconds,
-    }),
-    rateLimiter = null,
-    turnService = null,
-} = {}) {
-    if (!config) {
-        throw new Error('config is required');
-    }
+        retentionSeconds: config.mediaRetentionSeconds,
+    });
     const app = express();
     app.disable('x-powered-by');
     if (config.trustProxy !== null && config.trustProxy !== undefined && config.trustProxy !== false) {
@@ -295,6 +297,7 @@ export function createApp({
             voicemlClient,
             mediaService,
             sessionStore,
+            state,
             conversationStore,
             eventHub,
             channelAddressIdentifier: config.sfdcMessaging.channelAddressIdentifier,
@@ -368,6 +371,12 @@ export function createApp({
     };
     const csp = contentSecurityPolicy(config);
     app.locals.eventHub = eventHub;
+    app.locals.state = state;
+    // Work recorded before a restart, and replies that were waiting for an
+    // agent, resume now.
+    app.locals.sfdcMessageBridge?.start().catch((error) => {
+        console.error(`Salesforce bridge could not resume queued work: ${error.message}`);
+    });
 
     app.use((req, res, next) => {
         res.set({
@@ -382,15 +391,35 @@ export function createApp({
     app.use(compression());
     app.use(express.json({ limit: '64kb', type: 'application/json' }));
 
+    // Runs work that must not affect a response, and says so when it fails.
+    const inBackground = (what, work) => {
+        Promise.resolve()
+            .then(work)
+            .catch((error) => console.error(`Salesforce bridge could not ${what}: ${error.message}`));
+    };
+
+    // Registers a new session with the bridge without holding up the response.
+    const bridgeRemembers = (sessionToken) => {
+        if (!app.locals.sfdcMessageBridge) {
+            return;
+        }
+        inBackground('register a session', async () => {
+            const session = await sessionStore.getByToken(sessionToken);
+            if (session) {
+                await app.locals.sfdcMessageBridge.resume(session);
+            }
+        });
+    };
+
     const authenticate = route(async (req, res, next) => {
         const match = /^Bearer ([A-Za-z0-9_-]{32,})$/.exec(req.get('authorization') || '');
         if (!match) {
             throw new HttpError(401, 'VoiceML session is required', { code: 'SESSION_REQUIRED' });
         }
         req.voicemlSessionToken = match[1];
-        req.voicemlSession = sessionStore.get(req.voicemlSessionToken, req.get('x-csrf-token'));
-        conversationStore.bind(req.voicemlSession.eventStreamToken, req.voicemlSession.accountSid);
-        app.locals.sfdcMessageBridge?.remember(req.voicemlSessionToken, req.voicemlSession);
+        req.voicemlSession = await sessionStore.get(req.voicemlSessionToken, req.get('x-csrf-token'));
+        // The session counts as active, and may be the one a waiting reply needs.
+        await app.locals.sfdcMessageBridge?.remember(req.voicemlSessionToken, req.voicemlSession);
         next();
     });
 
@@ -412,7 +441,7 @@ export function createApp({
             res.set('Retry-After', '60');
             throw new HttpError(429, 'Too many sign-in attempts from this address; wait a minute and try again', { code: 'RATE_LIMITED' });
         }
-        if (sessionStore.activeCount() >= maxActiveSessions) {
+        if (await sessionStore.activeCount() >= maxActiveSessions) {
             throw new HttpError(503, 'Too many agent sessions are active; try again soon', { code: 'SESSION_CAPACITY' });
         }
         const session = {
@@ -421,8 +450,8 @@ export function createApp({
             baseUrl: voicemlClient.validateBaseUrl(req.body.baseUrl),
         };
         await voicemlClient.validateCredentials(session);
-        const created = sessionStore.create(session);
-        app.locals.sfdcMessageBridge?.remember(created.sessionToken, sessionStore.getByToken(created.sessionToken));
+        const created = await sessionStore.create(session);
+        bridgeRemembers(created.sessionToken);
         const { eventStreamToken, webhookId, ...publicSession } = created;
         res.status(201).json({
             ...publicSession,
@@ -454,28 +483,29 @@ export function createApp({
         });
     }));
 
-    app.post('/api/session/logout', authenticate, (req, res) => {
-        eventHub.closeSession(req.voicemlSession);
-        conversationStore.clear(req.voicemlSession.eventStreamToken);
-        app.locals.sfdcMessageBridge?.forget(req.voicemlSessionToken);
-        sessionStore.destroy(req.voicemlSessionToken);
+    app.post('/api/session/logout', authenticate, route(async (req, res) => {
+        await eventHub.closeSession(req.voicemlSession);
+        // The session's threads and queued forwarding go with it; a Salesforce
+        // reply that was to be sent from it waits for another agent.
+        await app.locals.sfdcMessageBridge?.forget(req.voicemlSessionToken);
+        await sessionStore.destroy(req.voicemlSessionToken);
         res.json({ success: true });
-    });
+    }));
 
     app.get('/api/public/events/:streamId', route(async (req, res) => {
-        const session = sessionStore.getByEventStream(req.params.streamId);
-        eventHub.register(session, res, () => {
+        const session = await sessionStore.getByEventStream(req.params.streamId);
+        await eventHub.register(session, res, async () => {
             try {
-                sessionStore.getByEventStream(req.params.streamId);
+                await sessionStore.getByEventStream(req.params.streamId);
                 return true;
             } catch {
                 return false;
             }
-        });
+        }, { lastEventId: req.get('last-event-id') });
     }));
 
     app.post('/api/public/voiceml/events/:webhookId', express.urlencoded({ extended: false, limit: '64kb' }), route(async (req, res) => {
-        const session = sessionStore.getByWebhookId(req.params.webhookId);
+        const session = await sessionStore.getByWebhookId(req.params.webhookId);
         verifyVoiceMLSignature({
             apiKey: session.apiKey,
             url: `${config.publicBaseUrl}${req.originalUrl}`,
@@ -483,18 +513,32 @@ export function createApp({
             suppliedSignature: req.get('x-twilio-signature'),
         });
         const event = normalizeVoiceMLWebhook(req.body);
-        conversationStore.bind(session.eventStreamToken, session.accountSid);
-        if (event.type === 'message') {
-            conversationStore.upsert(session.eventStreamToken, event);
-        } else if (event.type === 'message-status') {
-            conversationStore.applyStatus(session.eventStreamToken, event);
+        // An interim transcript is of no use once the moment has passed: it is
+        // delivered live and not kept. Everything else is committed, together
+        // with the work it owes Salesforce, before VoiceML is told it arrived.
+        const retained = !(event.type === 'transcription' && event.final === false);
+        let recorded = null;
+        await state.transaction(async () => {
+            if (event.type === 'message') {
+                await conversationStore.upsert(session.eventStreamToken, event);
+            } else if (event.type === 'message-status') {
+                await conversationStore.applyStatus(session.eventStreamToken, event);
+            }
+            if (retained) {
+                recorded = await eventHub.record(session, event);
+            }
+            await app.locals.sfdcMessageBridge?.record(session, event);
+        });
+        if (!retained || recorded) {
+            eventHub.deliver(session, event, recorded?.seq ?? null);
         }
-        eventHub.publish(session, event);
-        // The agent is served and VoiceML is acknowledged first. Forwarding to
+        res.status(204).end();
+        // The agent is served and VoiceML is acknowledged. Forwarding to
         // Salesforce then runs on its own with retries, so a Salesforce outage
         // neither delays the agent nor turns the callback into a failure.
-        res.status(204).end();
-        app.locals.sfdcMessageBridge?.accept(session, event);
+        if (app.locals.sfdcMessageBridge) {
+            inBackground(`take a ${event.type} event`, () => app.locals.sfdcMessageBridge.resume(session));
+        }
     }));
 
     const mediaUpload = multer({
@@ -503,15 +547,16 @@ export function createApp({
     });
     const syncMaxPages = config.syncMaxPages > 0 ? config.syncMaxPages : 20;
 
-    app.get('/api/messages/conversations', authenticate, (req, res) => {
+    app.get('/api/messages/conversations', authenticate, route(async (req, res) => {
         const requested = Number.parseInt(req.query.limit, 10);
         const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 500) : 50;
-        const conversations = conversationStore.list(req.voicemlSession.eventStreamToken, { limit }).map((conversation) => ({
+        const stored = await conversationStore.list(req.voicemlSession.eventStreamToken, { limit });
+        const conversations = await Promise.all(stored.map(async (conversation) => ({
             ...conversation,
-            messages: conversation.messages.map((message) => presentMessage(mediaService, sessionStore, req.voicemlSessionToken, req.voicemlSession, message)),
-        }));
+            messages: await Promise.all(conversation.messages.map((message) => presentMessage(mediaService, sessionStore, req.voicemlSessionToken, req.voicemlSession, message))),
+        })));
         res.json({ conversations });
-    });
+    }));
 
     // VoiceML lists history newest first, as Twilio does. A sync without a
     // cursor starts at the newest page; with `stopWhenKnown` it stops at the
@@ -546,8 +591,9 @@ export function createApp({
             fetched += messages.length;
             let changed = 0;
             for (let index = 0; index < messages.length; index += SYNC_CONCURRENCY) {
-                await Promise.all(messages.slice(index, index + SYNC_CONCURRENCY).map(async (message) => {
-                    const known = conversationStore.get(streamToken, message.sid);
+                const batch = messages.slice(index, index + SYNC_CONCURRENCY);
+                await Promise.all(batch.map(async (message) => {
+                    const known = await conversationStore.get(streamToken, message.sid);
                     if (Number(message.num_media) > 0 && !(known?.media?.length > 0)) {
                         const media = await voicemlClient.listMessageMedia(req.voicemlSession, message.sid);
                         message.media = media.media_list || [];
@@ -555,8 +601,9 @@ export function createApp({
                     if (!known || known.status !== message.status) {
                         changed += 1;
                     }
-                    conversationStore.upsert(streamToken, message);
                 }));
+                // Each batch is stored in one write, not one per message.
+                await state.transaction(() => Promise.all(batch.map((message) => conversationStore.upsert(streamToken, message))));
             }
             if (!result.next_page_uri) {
                 complete = true;
@@ -577,15 +624,17 @@ export function createApp({
                 break;
             }
         }
+        const stored = await conversationStore.list(streamToken);
+        const conversations = await Promise.all(stored.map(async (conversation) => ({
+            ...conversation,
+            messages: await Promise.all(conversation.messages.map((message) => presentMessage(mediaService, sessionStore, req.voicemlSessionToken, req.voicemlSession, message))),
+        })));
         res.json({
             complete,
             caughtUp: complete || caughtUp,
             fetched,
             next,
-            conversations: conversationStore.list(streamToken).map((conversation) => ({
-                ...conversation,
-                messages: conversation.messages.map((message) => presentMessage(mediaService, sessionStore, req.voicemlSessionToken, req.voicemlSession, message)),
-            })),
+            conversations,
         });
     }));
 
@@ -602,7 +651,7 @@ export function createApp({
         if (!req.body.Body && mediaUrls.length === 0) {
             throw new HttpError(400, 'Body or at least one MediaUrl is required', { code: 'MESSAGE_CONTENT_REQUIRED' });
         }
-        conversationStore.assertCanSend(req.voicemlSession.eventStreamToken, req.body.From, req.body.To);
+        await conversationStore.assertCanSend(req.voicemlSession.eventStreamToken, req.body.From, req.body.To);
         // Only the message itself is forwarded. Delivery receipts always come
         // back to this connector, whatever the request asked for.
         const created = await voicemlClient.createMessage(req.voicemlSession, {
@@ -615,32 +664,32 @@ export function createApp({
         });
         // What the thread shows is derived from the URLs, never from caller-supplied
         // attachment records.
-        const media = mediaUrls.map((url) => {
-            const upload = mediaService.originalUpload(url);
+        const media = await Promise.all(mediaUrls.map(async (url) => {
+            const upload = await mediaService.originalUpload(url);
             return upload
                 ? { sid: upload.sid, source_url: url, content_type: upload.content_type, filename: upload.filename }
                 : { source_url: url };
-        });
-        const message = conversationStore.upsert(req.voicemlSession.eventStreamToken, {
+        }));
+        const message = await conversationStore.upsert(req.voicemlSession.eventStreamToken, {
             ...created,
             direction: 'outbound-api',
             media,
         });
-        res.status(201).json(presentMessage(mediaService, sessionStore, req.voicemlSessionToken, req.voicemlSession, message));
+        res.status(201).json(await presentMessage(mediaService, sessionStore, req.voicemlSessionToken, req.voicemlSession, message));
     }));
 
-    app.get('/api/messages/:sid', authenticate, (req, res) => {
-        const message = conversationStore.get(req.voicemlSession.eventStreamToken, req.params.sid);
+    app.get('/api/messages/:sid', authenticate, route(async (req, res) => {
+        const message = await conversationStore.get(req.voicemlSession.eventStreamToken, req.params.sid);
         if (!message) {
             res.status(404).json({ message: 'Message not found', code: 'MESSAGE_NOT_FOUND' });
             return;
         }
-        res.json(presentMessage(mediaService, sessionStore, req.voicemlSessionToken, req.voicemlSession, message));
-    });
+        res.json(await presentMessage(mediaService, sessionStore, req.voicemlSessionToken, req.voicemlSession, message));
+    }));
 
     // A session acts only on Voice Call records it created itself.
-    const requireOwnedCallKey = (req) => {
-        if (!req.voicemlSession.vendorCallKeys?.has(req.params.vendorCallKey)) {
+    const requireOwnedCallKey = async (req) => {
+        if (!(await sessionStore.owns(req.voicemlSession, VENDOR_CALL_KEY, req.params.vendorCallKey))) {
             throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
         }
     };
@@ -653,16 +702,16 @@ export function createApp({
             throw new HttpError(400, 'vendorCallKey must be a string of up to 255 characters', { code: 'INVALID_PARAMETER' });
         }
         const result = await scvClient.createVoiceCall(tenant, req.body);
-        own(req.voicemlSession.vendorCallKeys, req.body.vendorCallKey);
+        await sessionStore.own(req.voicemlSession, VENDOR_CALL_KEY, req.body.vendorCallKey);
         if (result?.data?.voiceCallId) {
-            own(req.voicemlSession.voiceCallIds, result.data.voiceCallId);
+            await sessionStore.own(req.voicemlSession, VOICE_CALL, result.data.voiceCallId);
         }
         send(res, result, 201);
     }));
 
     app.patch('/api/scv/voice-calls/:voiceCallId', authenticate, requireScrt, route(async (req, res) => {
         const { tenant: supplied, ...update } = req.body || {};
-        if (!req.voicemlSession.voiceCallIds?.has(req.params.voiceCallId)) {
+        if (!(await sessionStore.owns(req.voicemlSession, VOICE_CALL, req.params.voiceCallId))) {
             throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
         }
         const unknown = Object.keys(update).filter((field) => !VOICE_CALL_UPDATE_FIELD_SET.has(field));
@@ -675,7 +724,7 @@ export function createApp({
     app.post('/api/scv/voice-calls/:vendorCallKey/messages', authenticate, requireScrt, route(async (req, res) => {
         const { tenant: supplied, ...transcript } = req.body || {};
         requireFields(transcript, ['content']);
-        requireOwnedCallKey(req);
+        await requireOwnedCallKey(req);
         send(res, await scvClient.createTranscript(tenantFor(supplied), req.params.vendorCallKey, transcript), 201);
     }));
 
@@ -684,7 +733,7 @@ export function createApp({
         if (!Array.isArray(events)) {
             throw new HttpError(400, 'events must be an array', { code: 'INVALID_EVENTS' });
         }
-        requireOwnedCallKey(req);
+        await requireOwnedCallKey(req);
         send(res, await scvClient.sendRealtimeTranscript(tenantFor(supplied), req.params.vendorCallKey, events));
     }));
 
@@ -717,7 +766,7 @@ export function createApp({
         }
         requireSid(recordingSid, 'RE');
         const recording = await voicemlClient.getRecording(req.voicemlSession, recordingSid, callSid);
-        const grant = sessionStore.createRecordingGrant(
+        const grant = await sessionStore.createRecordingGrant(
             req.voicemlSessionToken,
             req.voicemlSession,
             recordingSid,
@@ -746,7 +795,7 @@ export function createApp({
             expiresAt,
             suppliedSignature: req.query.signature,
         });
-        const grant = sessionStore.getRecordingGrant(req.params.grantId);
+        const grant = await sessionStore.getRecordingGrant(req.params.grantId);
         if (grant.kind === 'upload') {
             const served = await mediaService.serveUpload(grant, req.get('range'));
             res.status(served.status);
@@ -826,26 +875,16 @@ export function createApp({
         app.get('/messages', (req, res) => res.sendFile(path.join(config.distDirectory, 'messages.html')));
     }
 
-    // Drops what nothing references any more: threads of sessions that expired
-    // without a logout, events queued for dead streams, old correlations and
-    // upload files past retention. index.js runs this periodically.
+    // Drops what nothing references any more: sessions that expired without a
+    // logout, with their threads and event logs; events kept for streams that
+    // no longer exist; grants, correlations and queued work past their time;
+    // and upload files past retention. index.js runs this periodically.
     app.locals.maintenance = async () => {
-        const swept = conversationStore.sweep({
-            maxIdleMs: (config.sessionTtlSeconds > 0 ? config.sessionTtlSeconds : 28800) * 1000,
-        });
-        const dropped = eventHub.prune((streamToken) => {
-            try {
-                sessionStore.getByEventStream(streamToken);
-                return true;
-            } catch {
-                return false;
-            }
-        });
+        const swept = await state.sweep();
         const expired = await mediaService.sweepExpired({
             retentionSeconds: config.mediaRetentionSeconds > 0 ? config.mediaRetentionSeconds : 604800,
         });
-        app.locals.sfdcMessageBridge?.store.prune();
-        return { swept, dropped, expired };
+        return { swept: swept.sessions, dropped: swept.streams, expired };
     };
 
     app.use((error, req, res, next) => {

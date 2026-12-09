@@ -6,7 +6,7 @@
   "type": "module",
   "description": "VoiceML Service Cloud Voice connector and Salesforce packaging",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "build": "vite build",

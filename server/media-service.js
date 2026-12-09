@@ -1,7 +1,7 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
 import { HttpError } from './http.js';
 import { createRecordingLink } from './recording-links.js';
 
@@ -52,26 +52,36 @@ const EXTENSIONS = new Map([
     ['text/x-vcard', '.vcf'],
 ]);
 
+// Uploads are recognised by the hash of their public link, so no link to
+// private media is stored in the clear.
+function keyOf(sourceUrl) {
+    return createHash('sha256').update(sourceUrl || '').digest('hex');
+}
+
 export class MediaService {
     constructor({
+        state,
         directory,
         maxBytes = 1048576,
         allowedTypes = new Set(EXTENSIONS.keys()),
         publicBaseUrl,
         secret,
         ttlSeconds = 86400,
-        maxTracked = 5000,
+        retentionSeconds = 604800,
         now = () => Date.now(),
     }) {
+        if (!state) {
+            throw new Error('MediaService needs the state database');
+        }
+        this.state = state;
         this.directory = directory;
         this.maxBytes = maxBytes;
         this.allowedTypes = allowedTypes;
         this.publicBaseUrl = publicBaseUrl;
         this.secret = secret;
         this.ttlSeconds = ttlSeconds;
-        this.maxTracked = maxTracked;
+        this.retentionSeconds = retentionSeconds;
         this.now = now;
-        this.originalUploads = new Map();
     }
 
     #validate(file) {
@@ -97,7 +107,7 @@ export class MediaService {
         const filename = safeFilename(file.originalname);
         // The carrier may fetch an MMS attachment long after the agent signs out,
         // so the link is not revoked with the session. It still expires on its own.
-        const grant = sessionStore.createRecordingGrant(
+        const grant = await sessionStore.createRecordingGrant(
             sessionToken,
             session,
             id,
@@ -120,27 +130,35 @@ export class MediaService {
             storage: 'upload',
             filePath,
         };
-        this.#track(sourceUrl, uploaded);
+        // Kept for as long as the file, so the thread still shows the agent's
+        // own attachment, and the link the carrier was given still resolves,
+        // after a connector restart.
+        await this.#track(sourceUrl, uploaded);
         return uploaded;
     }
 
-    // Bounded: entries for long-gone uploads are of no use to a sync.
-    #track(sourceUrl, uploaded) {
-        this.originalUploads.set(sourceUrl, uploaded);
-        while (this.originalUploads.size > this.maxTracked) {
-            this.originalUploads.delete(this.originalUploads.keys().next().value);
-        }
+    async #track(sourceUrl, uploaded) {
+        const time = this.now();
+        await this.state.run(
+            'INSERT INTO uploads (key, file_path, value, created_at, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET file_path = EXCLUDED.file_path, value = EXCLUDED.value, created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at',
+            keyOf(sourceUrl),
+            uploaded.filePath,
+            this.state.seal(uploaded),
+            time,
+            time + this.retentionSeconds * 1000,
+        );
     }
 
-    originalUpload(sourceUrl) {
-        return this.originalUploads.get(sourceUrl) || null;
+    async originalUpload(sourceUrl) {
+        const row = await this.state.get('SELECT value FROM uploads WHERE key = ? AND expires_at > ?', keyOf(sourceUrl), this.now());
+        return row ? this.state.open(row.value) : null;
     }
 
     // Only an upload this connector itself stored is served from disk. Anything
     // else, whatever the caller claims about it, is remote media fetched from
     // VoiceML on demand.
-    grantForView(sessionToken, session, media, sessionStore) {
-        const original = this.originalUpload(media.sourceUrl);
+    async grantForView(sessionToken, session, media, sessionStore) {
+        const original = await this.originalUpload(media.sourceUrl);
         const extra = original
             ? {
                 kind: 'upload',
@@ -155,7 +173,7 @@ export class MediaService {
                 filename: media.filename,
                 reuseKey: `view:remote:${media.sourceUrl}`,
             };
-        const grant = sessionStore.createRecordingGrant(
+        const grant = await sessionStore.createRecordingGrant(
             sessionToken,
             session,
             original?.sid || media.sid || randomBytes(16).toString('hex'),
@@ -249,13 +267,15 @@ export class MediaService {
             } catch {
                 continue;
             }
-            for (const [sourceUrl, upload] of this.originalUploads) {
-                if (upload.filePath === filePath) {
-                    this.originalUploads.delete(sourceUrl);
-                }
-            }
+            await this.forgetFile(filePath);
             removed += 1;
         }
+        // Records of uploads that expired with them.
+        await this.state.run('DELETE FROM uploads WHERE expires_at <= ?', now());
         return removed;
+    }
+
+    async forgetFile(filePath) {
+        await this.state.run('DELETE FROM uploads WHERE file_path = ?', filePath);
     }
 }

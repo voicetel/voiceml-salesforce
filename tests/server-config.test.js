@@ -16,6 +16,15 @@ describe('server configuration', () => {
         expect(config.scvOrgId).toBeNull();
         expect(config.iceServers[0].urls).toMatch(/^stun:/);
         expect(config.sfdcMessaging.allowedAccountSid).toBeNull();
+        expect(config.stateEncryptionKey).toBeNull();
+    });
+
+    it('reads where the state lives and refuses a weak key for it', () => {
+        expect(env({}).stateDatabasePath).toMatch(/data\/connector\.sqlite$/);
+        expect(env({ STATE_DATABASE_PATH: '/var/lib/connector/state.sqlite' }).stateDatabasePath).toBe('/var/lib/connector/state.sqlite');
+        expect(() => env({ STATE_ENCRYPTION_KEY: 'replace-with-a-long-random-value' })).toThrow('STATE_ENCRYPTION_KEY');
+        expect(() => env({ STATE_ENCRYPTION_KEY: 'too-short' })).toThrow('at least 32 characters');
+        expect(env({ STATE_ENCRYPTION_KEY: 'k'.repeat(48) }).stateEncryptionKey).toBe('k'.repeat(48));
     });
 
     it('refuses a placeholder or short link secret instead of signing with it', () => {

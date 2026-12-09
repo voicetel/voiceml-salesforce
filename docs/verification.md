@@ -28,7 +28,7 @@ The suite covers:
 - VoiceML Basic auth, JSON paths, recording-control form bodies, WAV URLs, SIP-domain recording, and base-URL restrictions.
 - Agent sessions, CSRF checks, expiration, logout, and grant revocation.
 - Signed recording-link creation, tamper/expiry rejection, public Range streaming, and absence of session tokens in playback URLs.
-- VoiceML HMAC validation, callback normalization, retry deduplication, offline queueing, and SSE delivery.
+- VoiceML HMAC validation, callback normalization, retry deduplication, the agent's event log and resume by `Last-Event-ID`, and SSE delivery.
 - SMS/MMS form serialization, upload validation, signed grants, and byte-range downloads.
 - Inbound MMS normalization, duplicate suppression, pending delivery receipts, and history sync.
 - STOP/START/HELP behavior and shared opt-out scope.
@@ -36,6 +36,7 @@ The suite covers:
 - The voice adapter built with its real defaults (no injected id generator or publishers), standalone readiness, and the SDK's status and hangup contracts.
 - Multipart interaction bodies through a real HTTP server, CloudEvent payload decoding, Pub/Sub flow control and resume, and webhook acknowledgement before Salesforce forwarding.
 - Sign-in allowlisting, rate limiting and session caps, server-side SCRT tenant pinning, media download disposition, grant reuse, date ordering, bounded history sync, and the maintenance sweep.
+- The state database: sealed values that reject tampering and a changed key, transactions that commit as a whole or not at all, expiry, and a connector restart at the store, bridge and HTTP level.
 
 ## Not yet verified live
 
@@ -48,7 +49,7 @@ The following require credentials and infrastructure outside this repository and
 - A live pass proving VoiceML Message StatusCallback signatures against the connector validator (the platform signs them), required before delivery-receipt verification can pass.
 - Salesforce MessagingChannel, ConversationChannelDefinition, Interaction API, AgentWork, and Pub/Sub delivery.
 - Direct registered-device recording finalization and callback delivery.
-- Multi-replica behavior, restart recovery, or production-scale load.
+- Multi-replica behavior (the connector is single-replica) and production-scale load.
 
 ## Live checklist
 
@@ -86,7 +87,8 @@ Use a scratch org and the platform’s dedicated real test numbers. Do not inven
 - [ ] Recording playback works in Salesforce, including seeking via HTTP Range, and fails after grant expiry.
 - [ ] Playback URLs and Salesforce/browser logs contain no tenant API key or agent session token.
 - [ ] Final utterances appear once per track; partials do not become duplicate final messages.
-- [ ] Events arriving during an agent disconnect replay in order; a connector restart currently demonstrates the documented in-memory loss limitation.
+- [ ] Events arriving during an agent disconnect replay in order, and a browser that reconnects receives exactly what followed the last event it had.
+- [ ] Restart the connector during a call: the agent stays signed in, recording and transcript callbacks that arrive meanwhile are delivered on reconnect, and the Voice Call can still be completed.
 
 ### Messaging
 
@@ -97,10 +99,11 @@ Use a scratch org and the platform’s dedicated real test numbers. Do not inven
 - [ ] Reply from Salesforce through Pub/Sub and confirm the agent’s attachment is downloaded with OAuth, re-hosted, and sent as a repeated `MediaUrl`.
 - [ ] Confirm `sent`, `failed`, and `undelivered` do not produce acknowledgements; `delivered` produces exactly one, and SMS produces no read receipt.
 - [ ] Verify actual `sent`, `failed`, `delivered`, and `undelivered` callbacks against the connector’s HMAC validator with a dedicated test number.
+- [ ] Restart the connector while Salesforce is down; confirm an inbound message is forwarded exactly once when Salesforce is back, and that a Salesforce reply that was waiting is sent when an agent signs in.
 
 ### Remaining production work
 
-- [ ] Replace in-memory sessions, grants, callback queues, and Salesforce conversation correlation with durable, expiring, multi-node storage.
+- [ ] Live check of restart recovery with agents signed in: sessions, recording and media links, threads, queued events and Salesforce forwarding survive a restart, and nothing is delivered twice. (Covered by automated tests; not yet exercised on a deployed connector.)
 - [ ] Add administrative per-agent SIP provisioning and application callback management.
 - [ ] Add offline transcription for direct-device recordings.
 - [ ] Verify transfer/conference/supervision against real VoiceML behavior before enabling those capabilities.

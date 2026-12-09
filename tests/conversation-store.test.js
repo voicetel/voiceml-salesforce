@@ -1,19 +1,25 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ConversationStore, optOutAction } from '../server/conversation-store.js';
-import { CALLER_ID, CUSTOMER_NUMBER } from './helpers.js';
+import { SessionStore } from '../server/session-store.js';
+import { CALLER_ID, CUSTOMER_NUMBER, sessionCredentials, testState } from './helpers.js';
 
 const SESSION = 'event-stream-token';
 const OTHER_SESSION = 'other-event-stream-token';
 const SID = 'SMaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
 describe('conversation store', () => {
+    let state;
     let store;
-    beforeEach(() => {
-        store = new ConversationStore({ now: () => new Date('2026-12-08T12:00:00Z') });
+    beforeEach(async () => {
+        state = await testState();
+        store = new ConversationStore({ state, now: () => new Date('2026-12-08T12:00:00Z') });
+    });
+    afterEach(async () => {
+        await state.close();
     });
 
-    it('keeps inbound and outbound messages in the same contact thread without duplicates', () => {
-        store.upsert(SESSION, {
+    it('keeps inbound and outbound messages in the same contact thread without duplicates', async () => {
+        await store.upsert(SESSION, {
             sid: SID,
             direction: 'outbound-api',
             from: CALLER_ID,
@@ -21,7 +27,7 @@ describe('conversation store', () => {
             body: 'Hello',
             date_created: '2026-12-08T11:00:00Z',
         });
-        store.upsert(SESSION, {
+        await store.upsert(SESSION, {
             sid: 'SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
             direction: 'inbound',
             from: CUSTOMER_NUMBER,
@@ -29,7 +35,7 @@ describe('conversation store', () => {
             body: 'Reply',
             date_created: '2026-12-08T11:01:00Z',
         });
-        store.upsert(SESSION, {
+        await store.upsert(SESSION, {
             sid: SID,
             direction: 'outbound-api',
             from: CALLER_ID,
@@ -37,17 +43,19 @@ describe('conversation store', () => {
             body: 'Hello',
             date_created: '2026-12-08T11:00:00Z',
         });
-        const conversations = store.list(SESSION);
+        const conversations = await store.list(SESSION);
         expect(conversations).toHaveLength(1);
         expect(conversations[0].contact).toBe(CUSTOMER_NUMBER);
         expect(conversations[0].messages).toHaveLength(2);
         expect(conversations[0].messages.map((message) => message.direction)).toEqual(['outbound-api', 'inbound']);
-        expect(store.list(OTHER_SESSION)).toHaveLength(0);
+        expect(await store.list(OTHER_SESSION)).toHaveLength(0);
+        expect((await store.get(SESSION, SID)).body).toBe('Hello');
+        expect(await store.get(OTHER_SESSION, SID)).toBeNull();
     });
 
-    it('applies a delivery receipt that arrived before the send response', () => {
-        expect(store.applyStatus(SESSION, { sid: SID, status: 'delivered' })).toBeNull();
-        const message = store.upsert(SESSION, {
+    it('applies a delivery receipt that arrived before the send response', async () => {
+        expect(await store.applyStatus(SESSION, { sid: SID, status: 'delivered' })).toBeNull();
+        const message = await store.upsert(SESSION, {
             sid: SID,
             direction: 'outbound-api',
             from: CALLER_ID,
@@ -56,43 +64,58 @@ describe('conversation store', () => {
         });
         expect(message.status).toBe('delivered');
         expect(message.dateUpdated).toBe('2026-12-08T12:00:00.000Z');
+        // Only the first receipt was waiting; the message is simply updated from now on.
+        expect((await store.applyStatus(SESSION, { sid: SID, status: 'read' })).status).toBe('read');
     });
 
-    it('blocks sends after STOP and permits them again after START', () => {
-        store.upsert(SESSION, {
+    it('blocks sends after STOP and permits them again after START', async () => {
+        await store.upsert(SESSION, {
             sid: SID,
             direction: 'inbound',
             from: CUSTOMER_NUMBER,
             to: CALLER_ID,
             body: 'stop',
         });
-        expect(store.isOptedOut(SESSION, CALLER_ID, CUSTOMER_NUMBER)).toBe(true);
-        expect(() => store.assertCanSend(SESSION, CALLER_ID, CUSTOMER_NUMBER)).toThrowError(
+        expect(await store.isOptedOut(SESSION, CALLER_ID, CUSTOMER_NUMBER)).toBe(true);
+        await expect(store.assertCanSend(SESSION, CALLER_ID, CUSTOMER_NUMBER)).rejects.toMatchObject(
             expect.objectContaining({ code: 21610, message: 'Attempt to send to unsubscribed recipient' }),
         );
-        store.upsert(SESSION, {
+        await store.upsert(SESSION, {
             sid: 'SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
             direction: 'inbound',
             from: CUSTOMER_NUMBER,
             to: CALLER_ID,
             body: 'START',
         });
-        expect(store.isOptedOut(SESSION, CALLER_ID, CUSTOMER_NUMBER)).toBe(false);
-        expect(() => store.assertCanSend(SESSION, CALLER_ID, CUSTOMER_NUMBER)).not.toThrow();
+        expect(await store.isOptedOut(SESSION, CALLER_ID, CUSTOMER_NUMBER)).toBe(false);
+        await expect(store.assertCanSend(SESSION, CALLER_ID, CUSTOMER_NUMBER)).resolves.toBeUndefined();
     });
 
-    it('does not change opt-out state for HELP and clears state on logout', () => {
-        store.upsert(SESSION, {
+    it('shares opt-out state between the agents of one account', async () => {
+        const sessions = new SessionStore({ state });
+        const one = await sessions.create(sessionCredentials());
+        const two = await sessions.create(sessionCredentials());
+        await store.upsert(one.eventStreamToken, { sid: SID, direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'STOP' });
+        expect(await store.isOptedOut(two.eventStreamToken, CALLER_ID, CUSTOMER_NUMBER)).toBe(true);
+        // Another recipient is not affected.
+        expect(await store.isOptedOut(two.eventStreamToken, CALLER_ID, '+16315550199')).toBe(false);
+    });
+
+    it('does not change opt-out state for HELP, and clears the threads on logout', async () => {
+        await store.upsert(SESSION, {
             sid: SID,
             direction: 'inbound',
             from: CUSTOMER_NUMBER,
             to: CALLER_ID,
             body: 'HELP',
         });
-        expect(store.isOptedOut(SESSION, CALLER_ID, CUSTOMER_NUMBER)).toBe(false);
-        store.clear(SESSION);
-        expect(store.list(SESSION)).toHaveLength(0);
-        expect(store.pendingStatuses.size).toBe(0);
+        expect(await store.isOptedOut(SESSION, CALLER_ID, CUSTOMER_NUMBER)).toBe(false);
+        expect(await store.applyStatus(SESSION, { sid: 'SMpending', status: 'delivered' })).toBeNull();
+        await store.clear(SESSION);
+        expect(await store.list(SESSION)).toHaveLength(0);
+        // What was waiting for a message went with the threads.
+        const later = await store.upsert(SESSION, { sid: 'SMpending', direction: 'outbound-api', from: CALLER_ID, to: CUSTOMER_NUMBER, body: 'Sent later' });
+        expect(later.status).toBe('queued');
     });
 
     it('classifies keywords case-insensitively and ignores ordinary text', () => {
@@ -102,30 +125,38 @@ describe('conversation store', () => {
         expect(optOutAction('hello world')).toBe('');
     });
 
-    it('orders threads by time whatever the date format, and reclaims idle sessions', () => {
+    it('orders threads by time whatever the date format', async () => {
         let time = new Date('2026-12-09T13:00:00Z');
-        const timed = new ConversationStore({ now: () => time });
-        const ACCOUNT = 'AC11111111111111111111111111111111';
-        timed.bind(SESSION, ACCOUNT);
-        timed.upsert(SESSION, { sid: SID, direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'RFC 09 Dec', date_created: 'Wed, 09 Dec 2026 12:00:00 +0000' });
-        timed.upsert(SESSION, { sid: 'SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'ISO 05 Dec', date_created: '2026-12-05T12:00:00Z' });
-        timed.upsert(SESSION, { sid: 'SMcccccccccccccccccccccccccccccccc', direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'RFC 08 Dec', date_created: 'Tue, 08 Dec 2026 12:00:00 +0000' });
-        expect(timed.list(SESSION)[0].messages.map((message) => [message.body, message.dateCreated])).toEqual([
+        const timed = new ConversationStore({ state, now: () => time });
+        await timed.upsert(SESSION, { sid: SID, direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'RFC 09 Dec', date_created: 'Wed, 09 Dec 2026 12:00:00 +0000' });
+        await timed.upsert(SESSION, { sid: 'SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'ISO 05 Dec', date_created: '2026-12-05T12:00:00Z' });
+        await timed.upsert(SESSION, { sid: 'SMcccccccccccccccccccccccccccccccc', direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'RFC 08 Dec', date_created: 'Tue, 08 Dec 2026 12:00:00 +0000' });
+        expect((await timed.list(SESSION))[0].messages.map((message) => [message.body, message.dateCreated])).toEqual([
             ['ISO 05 Dec', '2026-12-05T12:00:00.000Z'],
             ['RFC 08 Dec', '2026-12-08T12:00:00.000Z'],
             ['RFC 09 Dec', '2026-12-09T12:00:00.000Z'],
         ]);
         // A date that cannot be read falls back to now rather than breaking the sort.
-        const undated = timed.upsert(SESSION, { sid: 'SMdddddddddddddddddddddddddddddddd', direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'no date', date_created: 'yesterday, roughly' });
+        const undated = await timed.upsert(SESSION, { sid: 'SMdddddddddddddddddddddddddddddddd', direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'no date', date_created: 'yesterday, roughly' });
         expect(undated.dateCreated).toBe('2026-12-09T13:00:00.000Z');
+        // The thread is as recent as the message handled into it last.
+        expect((await timed.list(SESSION))[0].lastActivity).toBe('2026-12-09T13:00:00.000Z');
+        // A thread shows only its newest messages.
+        expect((await timed.list(SESSION, { limit: 2 }))[0].messages.map((message) => message.body)).toEqual(['RFC 09 Dec', 'no date']);
+        expect(await timed.list(SESSION, { contact: '+16315550199' })).toEqual([]);
+    });
 
-        // SESSION has been idle for over an hour; OTHER_SESSION signed in half an hour ago.
-        time = new Date('2026-12-09T13:30:00Z');
-        timed.bind(OTHER_SESSION, ACCOUNT);
-        time = new Date('2026-12-09T14:00:00Z');
-        expect(timed.sweep({ maxIdleMs: 3600 * 1000 })).toBe(1);
-        expect(timed.list(SESSION)).toHaveLength(0);
-        expect(timed.accounts.has(SESSION)).toBe(false);
-        expect(timed.accounts.has(OTHER_SESSION)).toBe(true);
+    it('drops the threads with the session they belonged to', async () => {
+        let time = 1000;
+        const sessions = new SessionStore({ state, ttlSeconds: 1, now: () => time });
+        const session = await sessions.create(sessionCredentials());
+        await store.upsert(session.eventStreamToken, { sid: SID, direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'Kept with the session' });
+        await store.applyStatus(session.eventStreamToken, { sid: 'SMpending', status: 'delivered' });
+        expect(await store.list(session.eventStreamToken)).toHaveLength(1);
+        // Expired without a logout, as a closed tab would be.
+        time += 2000;
+        expect((await state.sweep(time)).sessions).toBe(1);
+        expect(await store.list(session.eventStreamToken)).toHaveLength(0);
+        expect((await store.upsert(session.eventStreamToken, { sid: 'SMpending', direction: 'outbound-api', from: CALLER_ID, to: CUSTOMER_NUMBER, body: '' })).status).toBe('queued');
     });
 });

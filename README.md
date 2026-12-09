@@ -5,9 +5,9 @@
 This repository connects Salesforce Omni-Channel and Service Cloud Messaging to VoiceML without Twilio Flex, TaskRouter, or Salesforce’s simulated telephony demo. Agents work in Salesforce’s standard softphone and messaging UIs, or the included standalone conversation UI. Voice audio travels directly between the agent’s browser and VoiceML over SIP over secure WebSocket (WSS) and WebRTC; SMS/MMS uses VoiceML’s Twilio-compatible Messages API and signed event callbacks.
 
 ![Version](https://img.shields.io/badge/version-0.1.0-blue)
-![Node](https://img.shields.io/badge/node-%E2%89%A522-blue)
+![Node](https://img.shields.io/badge/node-%E2%89%A522.13-blue)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause-green)
-![Tests](https://img.shields.io/badge/tests-222%20unit-brightgreen)
+![Tests](https://img.shields.io/badge/tests-254%20unit-brightgreen)
 ![Calling](https://img.shields.io/badge/calling-SIP%20%2F%20WebRTC-blue)
 ![Messaging](https://img.shields.io/badge/messaging-SMS%20%2F%20MMS-blue)
 
@@ -73,6 +73,7 @@ There are three separate integration planes. Keeping them distinct is important:
 - **Media plane:** a per-agent SIP.js softphone registers with VoiceML and carries the real call audio.
 - **VoiceML resource plane:** the backend calls VoiceML’s Twilio-compatible REST API for recording resources and SIP-domain configuration.
 - **Salesforce control plane:** the backend signs SCRT requests with the org’s telephony-integration private key and creates/updates Voice Calls, recording locations, and transcript messages.
+- **State:** one sealed SQLite file holds what must survive a restart: agent sessions, grants, each agent's event log, queued Salesforce work and conversation correlation. None of it is kept only in memory.
 
 ### Messaging control plane
 
@@ -90,9 +91,9 @@ SMS/MMS is deliberately separate from voice calls:
 ```
 
 - `Messages.json` is used for immediate explicit-`From` sends, which enforce opt-out `21610` synchronously.
-- Inbound SMS/MMS webhooks and delivery receipts are normalized separately, persisted, and pushed to the agent. VoiceML is acknowledged first; forwarding to Salesforce then runs in the background with bounded retries, so a Salesforce outage neither delays the agent nor fails the callback.
+- Inbound SMS/MMS webhooks and delivery receipts are normalized separately, stored, and pushed to the agent. Each event and the work it owes Salesforce are committed before VoiceML is acknowledged; the forwarding then runs in the background with bounded retries, so a Salesforce outage neither delays the agent nor fails the callback.
 - Text interactions use `EntryInteraction`; each MMS attachment uses an `AttachmentInteraction` with real bytes and `contentLength`.
-- Salesforce agent replies arrive through Pub/Sub, are deduplicated by replay/entry ID, and are sent back through VoiceML Messages. The subscription keeps its flow-control window full and resumes after the last replay id when the stream drops. The replay id of the last event the bridge finished with (sent, or refused for good) is kept in `SFDC_PUB_SUB_REPLAY_FILE`, so a restart resumes there instead of at the live tip. Salesforce attachments are downloaded with OAuth and re-hosted through the media grant service before being sent to the carrier. Replies use the connector's own callback URL, obey the opt-out check, and appear in the agent's thread.
+- Salesforce agent replies arrive through Pub/Sub, are deduplicated by replay/entry ID, and are sent back through VoiceML Messages. The subscription keeps its flow-control window full and resumes after the last replay id when the stream drops. A reply is settled as soon as the bridge has recorded it, and the replay id up to which every event has been settled is kept in `SFDC_PUB_SUB_REPLAY_FILE`, so a restart resumes there instead of at the live tip. A reply still being retried, or waiting for an agent to sign in, is held in the state file and sent from there. Salesforce attachments are downloaded with OAuth and re-hosted through the media grant service before being sent to the carrier. Replies use the connector's own callback URL, obey the opt-out check, and appear in the agent's thread.
 - Delivery acknowledgements are sent only for `delivered`, never for `sent`, `failed`, or `undelivered`. SMS has no read receipt and none is synthesized.
 
 ### Identifier correlation
@@ -159,7 +160,7 @@ That allows a recording or transcription callback to find the correct call even 
 ### Transcription and event delivery
 
 - Twilio-compatible HMAC validation on VoiceML recording/transcription callbacks.
-- Retry deduplication and an in-process queue for events received while an agent is disconnected.
+- Retry deduplication against the agent's event log, which keeps events received while an agent is disconnected and across a connector restart. A reconnecting browser resumes after the last event it received.
 - Per-agent server-sent events (SSE) from the backend to the connector.
 - Final utterances through SCRT `/messages`; interim events through `/realtimeConversationEvents`.
 - Track mapping: events are matched on the agent's own call leg, where `inbound_track` is the audio received from the agent, so `inbound_track` → `HUMAN_AGENT` and `outbound_track` → `END_USER` unless a sender type is supplied.
@@ -175,6 +176,13 @@ That allows a recording or transcription callback to find the correct call even 
 - Optional Salesforce BYO CCaaS bridge with OAuth JWT Bearer authentication, text and attachment interactions, AgentWork correlation, delivery acknowledgements, and Pub/Sub agent replies.
 - Attachment re-hosting from Salesforce to connector-controlled signed URLs rather than assuming a Salesforce URL is carrier-accessible.
 - A unit and local-integration suite (run `npm test` for the current count) that builds the voice adapter with its real defaults and drives the HTTP API against a local server.
+
+### Durable state
+
+- Agent sessions, recording and media grants, each agent's event log, queued Salesforce work, message threads and Salesforce correlation are kept in one SQLite file (`STATE_DATABASE_PATH`).
+- Everything stored is sealed with AES-256-GCM under `STATE_ENCRYPTION_KEY`, including the tenant API key of every signed-in agent, transcript text and message bodies.
+- Each record expires on its own; a maintenance sweep removes what has expired.
+- A connector restart loses nothing that was acknowledged. Signed-in agents stay signed in, links keep working, queued work resumes, and each agent's stream is sent what arrived meanwhile.
 
 ### Packaging and documentation
 
@@ -192,11 +200,14 @@ Read these before deploying:
 - Transfer, ad hoc conference, supervisor listen/barge, MOS, HID controls, queue management, and WhatsApp/RCS are not implemented and are disabled in capabilities.
 - VoiceML signs outbound Message StatusCallbacks with the tenant API key, and the connector verifies that HMAC on every callback; do not disable signature verification in the connector. A live delivery-receipt pass against a real number is still part of the production checklist.
 - Direct registered-device calls bypass FreeSWITCH. Enable recording on the SIP domain; do not expect FreeSWITCH live recording/transcription controls to operate on those calls. Offline transcription for direct-device recordings remains to be implemented.
-- Salesforce conversation correlation is currently an in-memory browser/backend cache, not a durable system of record. A shared durable mapping is required before running multiple connector replicas or expecting restart-safe replay.
-- The Salesforce bridge keeps its session registry, retry queue and seen-event set in memory. A restart loses VoiceML-originated forwarding that was still queued; Salesforce-originated replies are delivered again by Pub/Sub, because only settled events advance the stored replay position. Failures are not reported back to Salesforce: work that keeps failing after its retries is logged and dropped.
-- Agent sessions, recording grants, and callback queues are **in-memory and single-process**. They do not survive a connector restart and are not suitable for a multi-replica fleet without a durable store.
-- Stale threads, events queued for dead streams, old correlations and upload files past `MEDIA_RETENTION_SECONDS` are swept every 10 minutes. A carrier media link for an MMS already sent is not revoked by logout; it expires on its own.
-- Full call/session recovery after a browser reload is not complete. The current instance returns valid active-call DTOs; durable reconnection and replay require the live checklist and further work.
+- The connector runs as a **single replica**. Its state is one SQLite file that one process opens at a time. A deployment that needs several replicas behind one address would need a networked database and a way to reach the replica holding an agent's stream; that is not implemented.
+- Failures are not reported back to Salesforce: work that keeps failing after its retries is logged and dropped, and a reply nobody can send within a day is forgotten.
+- Events reach the browser **at least once**. A callback VoiceML retried, or a stream interrupted as it was written, can repeat an event. The connector's handlers are idempotent where it controls that (a recording update, a message upsert), and a final transcript carries a stable message ID.
+- Interim transcript events are delivered live only. A partial result that arrives while the agent is disconnected is not kept.
+- `STATE_ENCRYPTION_KEY` cannot be changed in place. The connector refuses to start with a different key. To change it, move the state file aside, which signs every agent out and discards what was stored.
+- A lost state file costs what a restart used to: agents sign in again, and work that was queued is gone. Keep it on a persistent disk and back it up with the connector's configuration.
+- Expired sessions with their threads, expired grants and correlations, queued work past a day and upload files past `MEDIA_RETENTION_SECONDS` are swept every 10 minutes. A carrier media link for an MMS already sent is not revoked by logout; it expires on its own.
+- Full call recovery after a browser reload is not complete. The agent's session survives a connector restart; the current instance returns valid active-call DTOs, and durable reconnection and replay require the live checklist and further work.
 - Per-agent SIP identity/activation-code creation is an administrative onboarding step, not yet automated in this repository.
 - TURN is not bundled. The default ICE list is public STUN from Google (five endpoints, `stun.l.google.com` through `stun4.l.google.com`) and Cloudflare (`stun.cloudflare.com:3478`). For agents on restrictive networks, configure Cloudflare TURN below: the connector generates short-lived credentials server-side and hands them only to signed-in sessions. A static TURN entry can also be supplied through `ICE_SERVERS` or entered on the login form.
 - Salesforce scratch-org validation and live Voice Call recording/transcript rendering require access to an actual org and have not been run by `npm test`.
@@ -207,7 +218,8 @@ Read these before deploying:
 
 ### Connector host
 
-- Node.js **22 or newer** and npm.
+- Node.js **22.13 or newer** and npm. The state database uses the built-in `node:sqlite`, which Node 22 marks as experimental and reports once at startup.
+- A persistent local disk for the state file and for uploaded media.
 - HTTPS in every Salesforce deployment. HTTP is only for local development.
 - A stable public connector origin, for example `https://salesforce-connector.example.com`.
 - Outbound access to VoiceML REST, VoiceML SIP WSS, and Salesforce SCRT.
@@ -254,6 +266,9 @@ openssl req -new -x509 \
 
 # Independent secret for recording playback grants.
 openssl rand -base64 48
+
+# Independent secret that seals the state database.
+openssl rand -base64 32
 ```
 
 Keep `.secrets/` outside source control and do not reuse the production key or recording secret in development. For a stronger deployment, store these in your secret manager rather than a home-directory file.
@@ -275,6 +290,9 @@ VOICEML_ALLOWED_BASE_URLS=https://voiceml.voicetel.com
 RECORDING_LINK_SECRET=paste-the-openssl-random-value-here
 RECORDING_LINK_TTL_SECONDS=300
 SESSION_TTL_SECONDS=28800
+
+STATE_DATABASE_PATH=./data/connector.sqlite
+STATE_ENCRYPTION_KEY=paste-the-second-openssl-random-value-here
 
 SCV_ALLOW_INSECURE_DEV=false
 ```
@@ -303,7 +321,7 @@ The login page has two credential groups. They are different secrets and must no
 | Field | What to enter | Storage behavior |
 | --- | --- | --- |
 | Account SID | VoiceML `AC…` tenant SID | Shown to the agent; not secret |
-| API key | Tenant VoiceML REST key | Validated by the backend and held only in the expiring server-side session |
+| API key | Tenant VoiceML REST key | Validated by the backend and held only in the expiring server-side session, sealed in the state database |
 | API base URL | Normally `https://voiceml.voicetel.com` | Must match `VOICEML_ALLOWED_BASE_URLS` |
 | SIP username | Agent’s individual SIP credential username | Tab-scoped softphone configuration |
 | SIP password | Agent’s individual SIP credential password | Tab-scoped; never substitute the REST API key |
@@ -347,7 +365,9 @@ All settings are environment variables. `.env` is loaded only by `server/index.j
 | `MEDIA_LINK_TTL_SECONDS` | `86400` | Carrier-facing media grant lifetime (24 hours) |
 | `MEDIA_RETENTION_SECONDS` | `604800` | Upload files older than this are deleted once their links have expired (7 days) |
 | `MESSAGE_SYNC_MAX_PAGES` | `20` | Pages of message history one sync request may walk |
-| `MAINTENANCE_INTERVAL_MS` | `600000` | How often stale threads, events, correlations and expired upload files are swept (10 minutes) |
+| `STATE_DATABASE_PATH` | `data/connector.sqlite` | **Required for operation.** One SQLite file holding agent sessions, grants, each agent's event log, queued Salesforce work and correlations across restarts. Keep it on a persistent disk; one connector process opens it at a time. Created `0600` inside a `0700` directory |
+| `STATE_ENCRYPTION_KEY` | — | **Required.** Seals everything the state database holds, the tenant API key of every signed-in agent included. Independent random value of at least 32 characters (`openssl rand -base64 32`); the example value is refused at startup. With a different key the connector refuses to start until the state file is moved aside |
+| `MAINTENANCE_INTERVAL_MS` | `600000` | How often expired sessions, grants, correlations, queued work and upload files are deleted (10 minutes). Reads already ignore expired records, so nothing depends on when this runs |
 | `ICE_SERVERS` | Google and Cloudflare public STUN | JSON array of additional ICE servers for the softphone (for example a static TURN entry), supplementing rather than replacing the default STUN servers. Configuration is never served publicly: ICE servers, TURN credentials included, are returned only with a signed-in session |
 | `TURN_CLOUDFLARE_KEY_ID` / `TURN_CLOUDFLARE_API_TOKEN` | unset | Cloudflare TURN key. When both are set, the connector generates short-lived Cloudflare TURN credentials server-side |
 | `TURN_CREDENTIAL_TTL_SECONDS` | `3600` | Lifetime requested for generated TURN credentials; cached server-side until shortly before expiry and refreshed in the browser before each call setup, so an agent session (8 hours by default) never dials with expired credentials. A provider that fails is skipped (STUN still works) and retried after a backoff |
@@ -382,12 +402,13 @@ Leave `SFDC_MESSAGING_ENABLED=false` until all required values are configured.
 | `USER_ID` | Salesforce user ID used for AgentWork creation |
 | `SFDC_VOICEML_ACCOUNT_SID` | VoiceML account that sends Salesforce replies. Set it whenever agents from more than one VoiceML account can sign in to the same connector |
 | `SF_PUB_SUB_EVENT_RECEIVE_LIMIT` | Pub/Sub receive batch size (100 by default) |
-| `SFDC_PUB_SUB_REPLAY_FILE` | Where the last handled replay id is kept across restarts (`data/sfdc-pubsub-replay.json` by default). If Salesforce no longer retains that position, the connector logs it, clears the stored position and resumes at the latest event. If the directory is not writable, startup logs that replay will not persist and messaging continues without restart recovery |
+| `SFDC_PUB_SUB_REPLAY_FILE` | Where the replay id up to which every Salesforce event has been recorded is kept across restarts (`data/sfdc-pubsub-replay.json` by default). If Salesforce no longer retains that position, the connector logs it, clears the stored position and resumes at the latest event. If the directory is not writable, startup logs that replay will not persist and messaging continues without restart recovery |
 
 Security notes:
 
 - Do not put VoiceML API keys, SIP passwords, or the SCRT private key in Vite variables, static resources, SFDX metadata, or the browser bundle.
 - Rotate `RECORDING_LINK_SECRET` independently of tenant credentials. Rotation invalidates outstanding playback links, which is normally desirable during an incident.
+- Protect the state file and `STATE_ENCRYPTION_KEY` together. The file holds sealed copies of tenant API keys, transcript text and message bodies; it is useless without the key, and the key should live in your secret manager, not in a shell history or a repository. Include the file in backups: without it a restore signs every agent out and loses queued work.
 - Set `SCV_ALLOWED_ORG_IDS` (or `SCV_ORG_ID`) even in a single-tenant deployment; SCRT stays off without one. The private key alone is not an authorization boundary for arbitrary orgs. Each agent session may update and transcribe only the Voice Calls it created, and an update may carry only the fields the connector sends (`isActiveCall`, `endTime`, `agentInteractionDuration`, `recordingLocation`, `totalRecordingDuration`).
 - Know who can sign in. Anyone holding a VoiceML API key for an account that can reach the allowed hosts can create a session. Set `VOICEML_ALLOWED_ACCOUNT_SIDS` to the accounts that belong to this deployment, and `SCV_SCRT_BASE_URL`, `SCV_ORG_ID` and `SCV_CALL_CENTER_NAME` so the server fixes where the SCV key is used.
 - ICE servers, including any TURN credentials, are delivered only to a browser with a signed-in agent session; configuration is never served publicly. Use time-limited TURN credentials or restrict the TURN server by network policy, because a signed-in agent's browser necessarily holds them.
@@ -680,14 +701,15 @@ The project uses `sourceApiVersion=64.0`. Use a version supported by the org and
 
 ## 🛡️ Production operation
 
-### Single-process initial deployment
+### Single-replica deployment
 
-The current store is in-memory. Until durable storage is implemented:
+The connector is one process with one state file:
 
-- run one connector replica;
-- use a process manager with bounded graceful shutdown;
-- expect agent sessions, callback queue entries, and outstanding playback grants to be lost on restart;
-- do not perform rolling multi-replica deployments or assume another replica can serve an existing agent stream.
+- run one replica. Do not point two processes at one `STATE_DATABASE_PATH`, and do not run rolling multi-replica deployments behind one address: a second replica could not reach the agent streams the first one holds;
+- keep `STATE_DATABASE_PATH` and `MEDIA_STORAGE_DIR` on a persistent disk, and `STATE_ENCRYPTION_KEY` in your secret manager;
+- use a process manager with bounded graceful shutdown.
+
+On restart, signed-in agents stay signed in, recording and media links keep working, queued Salesforce work resumes, and each agent's stream is sent what arrived while the connector was down. Restart recovery is covered by automated tests; exercising it on a deployed connector is on the [verification checklist](verification.md).
 
 ### Reverse proxy
 
@@ -697,13 +719,13 @@ Set `TRUST_PROXY` to the proxy's hop count or address range. Without it every ag
 
 ### Shutdown
 
-On `SIGTERM` or `SIGINT` the connector stops the Pub/Sub subscription and retry queue, closes every event stream, lets requests still in flight finish, and forces an exit only after 10 seconds.
+On `SIGTERM` or `SIGINT` the connector stops the Pub/Sub subscription, gives Salesforce work in flight up to two seconds to finish, closes every event stream, lets requests still in flight finish, closes the state database, and forces an exit only after 10 seconds.
 
 ### Secrets and logs
 
-- Mount the SCRT private key and recording-link secret through your secret manager.
+- Mount the SCRT private key, recording-link secret and state encryption key through your secret manager.
 - Do not log request Authorization headers, VoiceML credentials, SIP passwords, or full callback query strings.
-- Restrict access to connector host storage and logs. The server intentionally avoids logging those secrets, but proxy/APM tooling can capture them independently.
+- Restrict access to connector host storage and logs. The state file and uploaded media live on that storage. The server intentionally avoids logging those secrets, but proxy/APM tooling can capture them independently.
 - Set tenant source-CIDR rules to the connector host’s stable egress IP, not browser IPs.
 
 ### Health check
@@ -751,7 +773,7 @@ X-CSRF-Token: <agent-csrf-token>
 | `GET /api/public/recordings/{grantId}/content` | Signed, expiring grant | Stream recording audio with Range support |
 | `GET /api/voiceml/sip-domains/{domainSid}/recording` | Agent | Read direct-device recording configuration |
 | `POST /api/voiceml/sip-domains/{domainSid}/recording` | Agent | Update direct-device recording mode/trim |
-| `GET /api/public/events/{streamId}` | Random stream token | Subscribe to the agent’s VoiceML SSE events |
+| `GET /api/public/events/{streamId}` | Random stream token | Subscribe to the agent’s VoiceML SSE events; a reconnecting browser resumes after the last event it received |
 | `POST /api/public/voiceml/events/{webhookId}` | VoiceML HMAC | Ingest recording, transcription, inbound-message, and delivery-receipt callbacks |
 
 Session creation returns `sessionToken`, `csrfToken`, `eventsUrl`, `webhookUrl`, `accountSid`, `baseUrl`, `expiresAt`, and `iceServers`. It never returns the VoiceML API key.
@@ -775,7 +797,7 @@ npm run build
 npm run test:coverage
 ```
 
-The suite covers call lifecycle and duplicate-event suppression, SIP session behavior, DTMF and hold, SCRT JWTs and payloads, VoiceML paths/forms, session expiry and CSRF, signed playback and Range streaming, callback validation/deduplication, offline queueing, SSE delivery, SMS/MMS send/upload/download, opt-out, delivery races, Salesforce OAuth, Interaction payloads, AgentWork, attachment re-hosting, and Pub/Sub replay.
+The suite covers call lifecycle and duplicate-event suppression, SIP session behavior, DTMF and hold, SCRT JWTs and payloads, VoiceML paths/forms, session expiry and CSRF, signed playback and Range streaming, callback validation/deduplication, the agent's event log and resume after a disconnect or a restart, SSE delivery, SMS/MMS send/upload/download, opt-out, delivery races, Salesforce OAuth, Interaction payloads, AgentWork, attachment re-hosting, Pub/Sub replay, the sealed state database and its transactions, and restart recovery at the store, bridge and HTTP level.
 
 ### Required live checks
 
@@ -787,7 +809,7 @@ Use a scratch org and the dedicated real VoiceML test numbers. The detailed chec
 - confirm exactly one Voice Call and one terminal event per call;
 - verify direct-device recording has both tracks, seeking works in Salesforce, and links expire correctly;
 - verify final transcripts once per track and duplicate callbacks do not duplicate them;
-- verify callback replay during a disconnect, then document the expected loss on connector restart until durable storage is added;
+- verify callback replay during a disconnect, then restart the connector: agents stay signed in and receive what arrived meanwhile;
 - send a text-only SMS and a media-only MMS, verify VoiceML `MessageSid` and status progression, and play the attachment through the signed grant;
 - deliver the same inbound MMS twice and confirm one message, one Salesforce interaction, and one work item;
 - verify STOP returns 21610 on the next send, START re-enables it, and HELP does not change block state;
@@ -802,7 +824,7 @@ Use a scratch org and the dedicated real VoiceML test numbers. The detailed chec
 | --- | --- |
 | `401` when creating a session | VoiceML AccountSid/API key, tenant source-CIDR policy, API base URL allowlist, and HTTPS origin |
 | `403`, `429` or `503` when creating a session | `VOICEML_ALLOWED_ACCOUNT_SIDS`, the per-address sign-in limit (`SESSION_RATE_LIMIT_PER_MINUTE`, and `TRUST_PROXY` behind a proxy), or `SESSION_MAX_ACTIVE` |
-| The connector refuses to start | A setting that would silently disable a limit, a placeholder or short `RECORDING_LINK_SECRET`, or malformed `ICE_SERVERS`; the message names the setting |
+| The connector refuses to start | A setting that would silently disable a limit, a placeholder or short `RECORDING_LINK_SECRET` or `STATE_ENCRYPTION_KEY`, malformed `ICE_SERVERS`, or a state file written by a newer connector; the message names the setting |
 | SIP registration times out | WSS URL, SIP password, Auth/Registrations mapping, firewall/NAT, and whether another client already owns the same AOR |
 | Inbound calls do not arrive | Registration state, competing registrations for the same identity, SIP-domain routing, and the second-call 486 rule |
 | Microphone is never requested | This is intentional until dial/answer. If it still fails then, check HTTPS, browser permission, and Salesforce iframe microphone delegation |
@@ -813,7 +835,7 @@ Use a scratch org and the dedicated real VoiceML test numbers. The detailed chec
 | Callback signature is invalid | Exact public scheme/host/path, the tenant API key used for HMAC, and proxy/body transformations |
 | Duplicate Salesforce connect/hangup UI | Check for custom code publishing events outside the adapter; command-originated events belong to the base SDK, provider-originated events to the adapter |
 | Metadata fails to deploy | Salesforce CLI version, `sourceApiVersion`, Partner Telephony enablement, and the vendor API name/namespace |
-| Events stop after restart | Expected with the current in-memory store. Restore sessions/callback configuration and implement durable storage before fleet deployment |
+| The connector refuses to start: `STATE_ENCRYPTION_KEY` is not the key that sealed the state database | The key changed. Restore the previous key. Moving the state file aside starts empty: every agent signs in again and what was stored is gone |
 
 <a id="repository-layout"></a>
 
@@ -839,11 +861,14 @@ server/
   app.js                    Express routes and security headers
   index.js                  Process startup/shutdown
   config.js                 Environment configuration
-  session-store.js          Expiring sessions and recording grants
+  state-db.js               SQLite state database: schema, transactions, sealed values, expiry
+  state-key.js              STATE_ENCRYPTION_KEY parsing
+  session-store.js          Expiring sessions, what they created, and recording grants
+  job-store.js              Work owed to Salesforce, queued across restarts
   scv-client.js             Salesforce SCRT + RS256 JWT client
   voiceml-client.js         VoiceML REST client
   voiceml-events.js         Callback signature validation and normalization
-  event-hub.js              SSE delivery, dedupe, offline queue
+  event-hub.js              Agent event logs and SSE delivery with resume
   conversation-store.js     Contact threads, opt-out, and delivery-receipt correlation
   media-service.js          MMS upload, media grants, and range serving
   sfdc-oauth-client.js      OAuth JWT Bearer for messaging
@@ -870,12 +895,12 @@ tests/                      Unit and local HTTP integration tests
 ## 🛠️ Development roadmap
 
 1. Run the complete scratch-org/PSTN checklist with real VoiceML test numbers.
-2. Move agent sessions, grants, and callback jobs to durable expiring storage with replay and multi-replica support.
+2. Exercise restart recovery on a deployed connector. Sessions, grants, event logs, callback jobs and correlation are durable and expire on their own; a second replica would need a networked database and cross-replica delivery, to be added when a deployment needs it.
 3. Automate per-agent SIP provisioning and VoiceML application/callback management.
 4. Add direct-device recording transcription and call-record association.
 5. Implement transfer/conference/supervision only after live VoiceML behavior is captured and verified, then enable those SCV capabilities.
 6. Add operator guidance for sizing Cloudflare TURN usage on restricted agent networks (generation, refresh and STUN fallback are implemented).
-7. Move Salesforce conversation correlation and message/delivery status to durable shared storage (Pub/Sub replay positions are already kept in `SFDC_PUB_SUB_REPLAY_FILE` for a single process); then complete the live messaging verification of signed StatusCallbacks.
+7. Complete the live messaging verification of signed StatusCallbacks. Salesforce conversation correlation and message/delivery status are durable, and Pub/Sub replay positions are kept in `SFDC_PUB_SUB_REPLAY_FILE`.
 
 <a id="third-party-notices"></a>
 

@@ -1,12 +1,19 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { JobStore } from './job-store.js';
 import { SfdcConversationStore } from './sfdc-conversation-store.js';
 import { HttpError, readBytes } from './http.js';
 
 // Failures worth retrying: the remote side refused temporarily or the network failed.
 const RETRYABLE_STATUSES = new Set([401, 408, 429, 500, 502, 503, 504]);
-const PENDING_EVENT_LIMIT = 100;
 // Returned by a job that parked its event for later instead of finishing it.
 const PARKED = Symbol('parked');
+// Agent replies are sent one at a time, in the order Salesforce issued them.
+const REPLY_ORDER = 'salesforce-replies';
+// The worker looks again about this often while a job waits for its next attempt.
+const POLL_MS = 1000;
+function key(value) {
+    return createHash('sha256').update(value || '').digest('hex');
+}
 
 // Recognises the attachment types the media service accepts, for when
 // Salesforce sends a file with no usable MIME type.
@@ -38,15 +45,30 @@ function isAgentMessage(event) {
     return event?.entryType === 'Message' && event.messageType === 'StaticContentMessage';
 }
 
+// Maps VoiceML messages to Salesforce interactions and Salesforce replies back
+// to VoiceML. The work is kept in the state database: a job survives a
+// connector restart, and a duplicate delivery joins the job already recorded.
 export class SfdcMessageBridge {
+    // Ordering keys with a job running.
+    #active = new Set();
+    // Acknowledgements being sent, so one receipt is never acknowledged twice at once.
+    #acksInFlight = new Set();
+    // True until the first check: a reply may be waiting from before a restart.
+    #parked = true;
+    #pumping = false;
+    #wanted = false;
+    #timer = null;
+
     constructor({
         client,
         voicemlClient,
         mediaService,
         sessionStore,
+        state = null,
         conversationStore = null,
         eventHub = null,
-        store = new SfdcConversationStore(),
+        store = null,
+        jobs = null,
         channelAddressIdentifier,
         publicBaseUrl,
         routingOwner = 'Salesforce',
@@ -66,9 +88,14 @@ export class SfdcMessageBridge {
         this.voicemlClient = voicemlClient;
         this.mediaService = mediaService;
         this.sessionStore = sessionStore;
+        this.state = state || sessionStore?.state;
+        if (!this.state) {
+            throw new Error('SfdcMessageBridge needs the state database');
+        }
         this.conversationStore = conversationStore;
         this.eventHub = eventHub;
-        this.store = store;
+        this.store = store || new SfdcConversationStore({ state: this.state, now });
+        this.jobs = jobs || new JobStore({ state: this.state, now, maxJobs: maxQueue });
         this.channelAddressIdentifier = channelAddressIdentifier;
         this.publicBaseUrl = publicBaseUrl;
         this.routingOwner = routingOwner;
@@ -78,82 +105,72 @@ export class SfdcMessageBridge {
         this.allowedAccountSid = allowedAccountSid;
         this.maxAttachmentBytes = maxAttachmentBytes;
         this.maxAttempts = maxAttempts;
-        this.maxQueue = maxQueue;
         this.retryBaseDelayMs = retryBaseDelayMs;
         this.retryMaxDelayMs = retryMaxDelayMs;
         this.logger = logger;
         this.now = now;
-        // session token -> { accountSid, baseUrl, lastActiveAt }. Credentials are
-        // never held here: they are resolved from the session store at use time,
-        // so a session that logged out or expired cannot be used.
-        this.sessions = new Map();
-        this.jobs = new Map();
-        this.chains = new Map();
-        this.acksInFlight = new Set();
-        this.pendingSfdcEvents = [];
+        // Credentials are never held here: they are read from the session store
+        // at use time, so a session that logged out or expired cannot be used.
         this.stopped = false;
     }
 
-    // Registers an agent session as a possible bridge user and releases any
-    // Salesforce replies that arrived before one existed.
-    remember(sessionToken, session) {
-        if (!sessionToken || !session) {
-            return [];
-        }
-        this.sessions.set(sessionToken, {
-            accountSid: session.accountSid,
-            baseUrl: session.baseUrl,
-            lastActiveAt: this.now(),
-        });
-        if (this.pendingSfdcEvents.length === 0) {
-            return [];
-        }
-        const pending = this.pendingSfdcEvents;
-        this.pendingSfdcEvents = [];
-        for (const { event, onSettled } of pending) {
-            this.acceptSfdcEvent(event, { onSettled });
-        }
-        return pending.map(({ event }) => event);
+    // Runs what is already recorded: work a stopped process left unfinished,
+    // and replies that were waiting for an agent.
+    async start() {
+        await this.jobs.recover();
+        this.#schedule(await this.jobs.nextRunAt());
+        this.kick();
     }
 
-    // Called on logout: the session's own queued work is dropped and its token
-    // is forgotten. A Salesforce reply queued behind it is kept: it chooses its
-    // sending session when it runs, so another agent (or a later sign-in) sends it.
-    forget(sessionToken) {
-        this.sessions.delete(sessionToken);
-        this.chains.delete(sessionToken);
-        for (const [key, job] of this.jobs) {
-            if (job.sessionToken === sessionToken && job.kind !== 'sfdc') {
-                this.#cancel(job);
-                this.jobs.delete(key);
+    // Starts whatever is due, now and as it falls due.
+    kick() {
+        this.#wanted = true;
+        if (this.#pumping || this.stopped) {
+            return;
+        }
+        // Started outside any transaction the caller is in: the work is its own.
+        this.state.detached(() => this.#drain()).catch((error) => {
+            if (this.stopped) {
+                return;
             }
-        }
+            this.logger.error(`Salesforce bridge could not run queued work: ${error.message}`);
+            this.#schedule(this.now() + POLL_MS);
+        });
     }
 
-    // Webhook entry point, used after VoiceML has already been acknowledged so
-    // that a Salesforce outage never delays or fails the agent's own delivery.
-    accept(session, event) {
-        const sessionToken = session.sessionToken;
-        this.remember(sessionToken, session);
+    // Records the work an event owes Salesforce without starting it, so that a
+    // caller can commit it together with the event it belongs to.
+    async record(session, event) {
         if (event.type === 'message') {
-            this.#enqueue(`inbound:${event.sid}`, { sessionToken }, async () => {
-                const live = this.#resolve(sessionToken);
-                if (live) {
-                    await this.handleInbound(live, event);
-                }
-            });
-        } else if (event.type === 'message-status') {
-            this.#enqueue(`ack:${event.sid}`, {}, async () => {
-                await this.handleDeliveryStatus(event);
-            });
+            return this.#record({ id: `inbound:${event.sid}`, kind: 'inbound', orderKey: session.key || key(session.sessionToken), value: event });
         }
+        if (event.type === 'message-status') {
+            return this.#record({ id: `ack:${event.sid}`, kind: 'ack', value: event });
+        }
+        return { created: false, full: false };
+    }
+
+    // Webhook entry point: records the work and lets it run. Used after VoiceML
+    // has already been acknowledged, so a Salesforce outage never delays or
+    // fails the agent's own delivery.
+    async accept(session, event) {
+        await this.record(session, event);
+        await this.resume(session);
+    }
+
+    // Takes up work already recorded for a session's event, once the sender
+    // has been answered: the session counts as active, replies that were
+    // waiting for it are released, and due work is started.
+    async resume(session) {
+        await this.remember(session.sessionToken, session);
+        this.kick();
     }
 
     // Pub/Sub entry point: an agent's reply from Salesforce. `onSettled` runs
-    // once the event needs nothing more from this process: sent, refused for
-    // good, or of no interest. It does not run while the event waits for an
-    // agent session, so the subscriber does not record it as handled.
-    acceptSfdcEvent(event, { onSettled = null } = {}) {
+    // once the event needs nothing more from Pub/Sub, which is as soon as the
+    // reply is recorded: the record outlives a restart, so the event is not
+    // delivered again.
+    async acceptSfdcEvent(event, { onSettled = null } = {}) {
         const settle = () => {
             try {
                 onSettled?.();
@@ -165,72 +182,92 @@ export class SfdcMessageBridge {
             settle();
             return false;
         }
-        const key = event.replayId || event.identifier;
-        if (this.store.seen(key)) {
+        const eventKey = event.replayId || event.identifier;
+        if (await this.store.seen(eventKey)) {
             settle();
             return false;
         }
-        const selected = this.#selectSession();
+        // With several VoiceML accounts signed in, nothing is sent until one is named.
+        const selected = await this.#selectSession();
+        const recorded = await this.#record({ id: `sfdc:${eventKey}`, kind: 'sfdc', orderKey: REPLY_ORDER, state: selected ? 'queued' : 'parked', value: event });
+        settle();
         if (!selected) {
-            this.#park(event, settle);
-            return false;
+            this.#parked = true;
+        } else {
+            this.kick();
         }
-        // If the reply has to wait after all, it takes every settle callback
-        // joined to its job with it.
-        return this.#enqueue(`sfdc:${key}`, { sessionToken: selected.sessionToken, kind: 'sfdc', onSettled: settle }, async (job) => {
-            return this.#sendSfdcEvent(event, () => this.#settle(job));
-        });
+        return recorded.created && Boolean(selected);
     }
 
-    #park(event, onSettled) {
-        const key = event.replayId || event.identifier;
-        const waiting = this.pendingSfdcEvents.find((pending) => (pending.event.replayId || pending.event.identifier) === key);
-        if (waiting) {
-            const first = waiting.onSettled;
-            waiting.onSettled = () => {
-                first?.();
-                onSettled?.();
-            };
-            return;
+    // Registers an agent session as a possible sender and releases any replies
+    // that were waiting for one.
+    async remember(sessionToken, session) {
+        if (!sessionToken || !session) {
+            return [];
         }
-        this.pendingSfdcEvents.push({ event, onSettled });
-        while (this.pendingSfdcEvents.length > PENDING_EVENT_LIMIT) {
-            const dropped = this.pendingSfdcEvents.shift();
-            this.logger.error(`Salesforce bridge dropped reply ${dropped.event.replayId || dropped.event.identifier}: no agent session signed in and ${PENDING_EVENT_LIMIT} replies already waiting`);
-            dropped.onSettled?.();
+        await this.sessionStore.touch(session.key || key(sessionToken));
+        if (!this.#parked) {
+            return [];
         }
+        const released = await this.jobs.releaseParked();
+        this.#parked = false;
+        if (released.length > 0) {
+            this.kick();
+        }
+        return released;
     }
 
-    // Resolves once the queued work has drained, or the timeout passes.
+    // Called on logout. The session's own queued work is dropped; a Salesforce
+    // reply is kept, because it chooses its sender when it runs.
+    async forget(sessionToken) {
+        await this.jobs.drop(key(sessionToken));
+    }
+
+    // Resolves with the number of jobs still in flight once the queued work has
+    // drained, or the timeout passes. The deadline is the wall clock, so it
+    // holds whatever clock the bridge itself is keeping.
     async idle({ timeoutMs = 5000, intervalMs = 5 } = {}) {
-        const deadline = this.now() + timeoutMs;
-        while (this.jobs.size > 0 && this.now() < deadline) {
+        const deadline = Date.now() + timeoutMs;
+        while ((await this.jobs.pendingCount()) > 0 && Date.now() < deadline) {
             await new Promise((resolve) => setTimeout(resolve, intervalMs));
         }
-        return this.jobs.size;
+        return this.jobs.pendingCount();
     }
 
     stop() {
         this.stopped = true;
-        for (const job of this.jobs.values()) {
-            this.#cancel(job);
-        }
-        this.jobs.clear();
+        clearTimeout(this.#timer?.handle);
+        this.#timer = null;
+        // Work in flight is left to finish; see settle(). A job that does not
+        // is recorded as unfinished, so it runs again after the restart.
     }
 
-    async #maybeCreateAgentWork(correlation) {
-        if (!this.autoCreateAgentWork || this.routingOwner !== 'Partner' || !correlation.workItemId || this.store.byWorkItemId(correlation.workItemId)?.agentWorkId) {
-            return null;
+    // Resolves once no job is running, or the timeout passes. Shutdown calls
+    // it so that work in flight is recorded as done before the state closes.
+    async settle({ timeoutMs = 2000, intervalMs = 5 } = {}) {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            const running = await this.jobs.count('running').catch(() => 0);
+            if (running === 0) {
+                return;
+            }
+            await new Promise((resolve) => setTimeout(resolve, intervalMs));
         }
-        const result = await this.client.createAgentWork({
-            userId: this.userId,
-            workItemId: correlation.workItemId,
-            conversationIdentifier: correlation.conversationIdentifier,
-            capacityWeight: this.capacityWeight,
-        });
-        correlation.agentWorkId = result.data?.agentWorkId || null;
-        this.store.correlate(correlation.messageSid, correlation);
-        return result;
+    }
+
+    // Queued and running jobs.
+    pendingCount() {
+        return this.jobs.pendingCount();
+    }
+
+    // Replies waiting for an agent to sign in.
+    parkedCount() {
+        return this.jobs.count('parked');
+    }
+
+    // Live sessions this bridge may send from.
+    async sessionCount() {
+        return (await this.sessionStore.liveSessions()).filter((session) => this.#allowed(session)).length;
     }
 
     // Idempotent: every interaction is marked seen only once it has succeeded,
@@ -240,7 +277,7 @@ export class SfdcMessageBridge {
         const endUserClientIdentifier = event.from;
         const results = [];
         const textKey = `${event.sid}:text`;
-        if (!this.store.seen(textKey) && (event.body?.trim() || (event.media || []).length === 0)) {
+        if (!(await this.store.seen(textKey)) && (event.body?.trim() || (event.media || []).length === 0)) {
             const entryId = randomUUID();
             const result = await this.client.sendText({
                 channelAddressIdentifier,
@@ -250,7 +287,7 @@ export class SfdcMessageBridge {
             });
             const conversationIdentifier = result.data?.conversationIdentifier;
             const workItemId = result.data?.workItemIds?.[0];
-            this.store.correlate(event.sid, {
+            await this.store.correlate(event.sid, {
                 entryId,
                 conversationIdentifier,
                 workItemId,
@@ -258,19 +295,19 @@ export class SfdcMessageBridge {
                 endUserClientIdentifier,
                 direction: 'inbound',
             });
-            await this.#maybeCreateAgentWork(this.store.bySid(event.sid));
-            this.store.markSeen(textKey);
+            await this.#maybeCreateAgentWork(await this.store.bySid(event.sid));
+            await this.store.markSeen(textKey);
             results.push(result);
         }
         for (const [index, item] of (event.media || []).entries()) {
             const media = mediaSource(item);
             const mediaKey = `${event.sid}:media:${media.sid || index}`;
-            if (this.store.seen(mediaKey)) {
+            if (await this.store.seen(mediaKey)) {
                 continue;
             }
             if (!media.url) {
                 this.logger.error(`Salesforce bridge skipped attachment ${index + 1} of ${event.sid}: VoiceML sent no media URL`);
-                this.store.markSeen(mediaKey);
+                await this.store.markSeen(mediaKey);
                 continue;
             }
             let response;
@@ -298,8 +335,8 @@ export class SfdcMessageBridge {
                     contentType: media.contentType,
                 },
             });
-            const previous = this.store.bySid(event.sid) || {};
-            this.store.correlate(event.sid, {
+            const previous = await this.store.bySid(event.sid) || {};
+            await this.store.correlate(event.sid, {
                 ...previous,
                 entryId,
                 conversationIdentifier: result.data?.conversationIdentifier || previous.conversationIdentifier,
@@ -308,8 +345,8 @@ export class SfdcMessageBridge {
                 endUserClientIdentifier,
                 direction: 'inbound',
             });
-            await this.#maybeCreateAgentWork(this.store.bySid(event.sid));
-            this.store.markSeen(mediaKey);
+            await this.#maybeCreateAgentWork(await this.store.bySid(event.sid));
+            await this.store.markSeen(mediaKey);
             results.push(result);
         }
         return results;
@@ -321,55 +358,69 @@ export class SfdcMessageBridge {
         if (event.status !== 'delivered') {
             return null;
         }
-        const key = `${event.sid}:${event.status}`;
-        if (this.store.seen(key) || this.acksInFlight.has(key)) {
+        const marker = `${event.sid}:${event.status}`;
+        if ((await this.store.seen(marker)) || this.#acksInFlight.has(marker)) {
             return null;
         }
-        const correlation = this.store.bySid(event.sid);
+        const correlation = await this.store.bySid(event.sid);
         if (!correlation || correlation.direction !== 'outbound-api') {
             return null;
         }
-        this.acksInFlight.add(key);
+        this.#acksInFlight.add(marker);
         try {
             const result = await this.client.sendDeliveryAcknowledgement({
                 conversationIdentifier: correlation.conversationIdentifier,
                 endUserClientIdentifier: correlation.endUserClientIdentifier,
                 entryId: correlation.entryId,
             });
-            this.store.markSeen(key);
+            await this.store.markSeen(marker);
             return result;
         } finally {
-            this.acksInFlight.delete(key);
+            this.#acksInFlight.delete(marker);
         }
+    }
+
+    // Sends an agent's reply now, when a session can send it. With nobody
+    // signed in it is recorded, and goes out when an agent signs in.
+    async handleSfdcEvent(event) {
+        if (!isAgentMessage(event)) {
+            return null;
+        }
+        const eventKey = event.replayId || event.identifier;
+        if (await this.store.seen(eventKey)) {
+            return null;
+        }
+        if (!(await this.#selectSession())) {
+            this.#parked = true;
+            await this.#record({ id: `sfdc:${eventKey}`, kind: 'sfdc', orderKey: REPLY_ORDER, state: 'parked', value: event });
+            return null;
+        }
+        return this.#sendSfdcEvent(event);
     }
 
     // Sends an agent's reply through VoiceML. Every attachment is downloaded and
     // re-hosted before anything is sent, so a failure never sends a partial reply.
     // The callback URL is always this connector's own: an event cannot redirect
     // delivery receipts elsewhere.
-    async handleSfdcEvent(event, { onSettled = null } = {}) {
-        const result = await this.#sendSfdcEvent(event, onSettled);
-        return result === PARKED ? null : result;
-    }
-
-    async #sendSfdcEvent(event, onSettled) {
+    async #sendSfdcEvent(event) {
         if (!isAgentMessage(event)) {
             return null;
         }
         const eventKey = event.replayId || event.identifier;
-        if (this.store.seen(eventKey)) {
+        if (await this.store.seen(eventKey)) {
             return null;
         }
-        const selected = this.#selectSession();
+        const selected = await this.#selectSession();
         if (!selected) {
-            this.#park(event, onSettled);
+            // Nobody can send it now. It waits until an agent signs in.
+            this.#parked = true;
             return PARKED;
         }
-        const { sessionToken, session } = selected;
-        // The conversation store is keyed by stream, exactly as the webhook routes do.
+        const { session } = selected;
+        // The conversation store is keyed by stream, exactly as the webhook routes are.
         const streamToken = session.eventStreamToken;
         const from = event.channelAddressIdentifier || this.channelAddressIdentifier;
-        this.conversationStore?.assertCanSend(streamToken, from, event.recipient);
+        await this.conversationStore?.assertCanSend(streamToken, from, event.recipient);
         const media = [];
         for (const attachment of event.attachments || []) {
             const response = await this.client.fetchAttachment(attachment.url);
@@ -377,7 +428,7 @@ export class SfdcMessageBridge {
                 throw new HttpError(502, `Salesforce attachment download failed (${response.status})`, { code: 'SFDC_ATTACHMENT_DOWNLOAD_FAILED' });
             }
             const buffer = await readBytes(response, this.maxAttachmentBytes);
-            const uploaded = await this.mediaService.upload(sessionToken, session, {
+            const uploaded = await this.mediaService.upload(session.sessionToken, session, {
                 buffer,
                 mimetype: attachment.mimeType || sniffContentType(buffer) || 'application/octet-stream',
                 originalname: attachment.name || 'attachment',
@@ -391,7 +442,7 @@ export class SfdcMessageBridge {
             MediaUrl: media.map((item) => item.source_url),
             StatusCallback: `${this.publicBaseUrl}/api/public/voiceml/events/${session.webhookId}`,
         });
-        this.store.correlate(created.sid, {
+        await this.store.correlate(created.sid, {
             entryId: event.identifier,
             conversationIdentifier: event.conversationIdentifier,
             workItemId: event.workItemId,
@@ -399,132 +450,165 @@ export class SfdcMessageBridge {
             endUserClientIdentifier: event.recipient,
             direction: 'outbound-api',
         });
-        this.store.markSeen(eventKey);
+        await this.store.markSeen(eventKey);
         // Keep the agent's own thread in step with what Salesforce sent.
         if (this.conversationStore) {
-            const stored = this.conversationStore.upsert(streamToken, { ...created, direction: 'outbound-api', media });
-            this.eventHub?.publish(session, { ...stored, type: 'message' });
+            const stored = await this.conversationStore.upsert(streamToken, { ...created, direction: 'outbound-api', media });
+            await this.eventHub?.publish(session, { ...stored, type: 'message' });
         }
         return created;
     }
 
-    // Only a live session may drive the bridge, and only for the pinned account
-    // when one is configured.
-    #resolve(sessionToken) {
-        const session = this.sessionStore.getByToken(sessionToken);
-        if (!session || (this.allowedAccountSid && session.accountSid !== this.allowedAccountSid)) {
+    async #maybeCreateAgentWork(correlation) {
+        if (!this.autoCreateAgentWork || this.routingOwner !== 'Partner' || !correlation.workItemId) {
             return null;
         }
-        return session;
+        // AgentWork is created once per work item, whoever gets there first.
+        if (!(await this.store.claimWorkItem(correlation.workItemId))) {
+            return null;
+        }
+        try {
+            const result = await this.client.createAgentWork({
+                userId: this.userId,
+                workItemId: correlation.workItemId,
+                conversationIdentifier: correlation.conversationIdentifier,
+                capacityWeight: this.capacityWeight,
+            });
+            correlation.agentWorkId = result.data?.agentWorkId || null;
+            await this.store.correlate(correlation.messageSid, correlation);
+            await this.store.setAgentWorkId(correlation.workItemId, correlation.agentWorkId);
+            return result;
+        } catch (error) {
+            // The attempt failed, so the next one may create the work item.
+            await this.store.releaseWorkItem(correlation.workItemId).catch(() => {});
+            throw error;
+        }
+    }
+
+    // Only a live session may drive the bridge, and only for the pinned
+    // account when one is configured.
+    #allowed(session) {
+        return !this.allowedAccountSid || session.accountSid === this.allowedAccountSid;
     }
 
     // Chooses the agent session that sends a Salesforce reply: the most recently
     // active live one. Sessions from several VoiceML accounts at once are
     // ambiguous, so nothing is sent until SFDC_VOICEML_ACCOUNT_SID names one.
-    #selectSession() {
-        const live = [];
-        for (const [sessionToken, entry] of this.sessions) {
-            const session = this.#resolve(sessionToken);
-            if (!session) {
-                this.sessions.delete(sessionToken);
-                continue;
-            }
-            live.push({ sessionToken, session, lastActiveAt: entry.lastActiveAt });
-        }
+    async #selectSession() {
+        const live = (await this.sessionStore.liveSessions()).filter((session) => this.#allowed(session));
         if (live.length === 0) {
             return null;
         }
-        const accounts = new Set(live.map(({ session }) => `${session.baseUrl}|${session.accountSid}`));
+        const accounts = new Set(live.map((session) => `${session.baseUrl}|${session.accountSid}`));
         if (accounts.size > 1) {
             this.logger.error('Salesforce bridge: agents from several VoiceML accounts are signed in; set SFDC_VOICEML_ACCOUNT_SID to choose which one sends replies');
             return null;
         }
-        return live.sort((left, right) => right.lastActiveAt - left.lastActiveAt)[0];
+        return { session: live[0] };
     }
 
-    #enqueue(key, { sessionToken = null, kind = null, onSettled = null }, run) {
-        if (this.stopped) {
-            return false;
+    async #record(job) {
+        const recorded = await this.jobs.enqueue(job);
+        if (recorded.full) {
+            this.logger.error(`Salesforce bridge queue is full; dropping ${job.id}`);
         }
-        const existing = this.jobs.get(key);
-        if (existing) {
-            // A duplicate delivery joins the job already queued for it.
-            if (onSettled) {
-                existing.settlers.push(onSettled);
-            }
-            return false;
-        }
-        if (this.jobs.size >= this.maxQueue) {
-            this.logger.error(`Salesforce bridge queue is full; dropping ${key}`);
-            onSettled?.();
-            return false;
-        }
-        const job = { key, sessionToken, kind, run, settlers: onSettled ? [onSettled] : [], attempts: 0, timer: null, cancelled: false };
-        this.jobs.set(key, job);
-        const start = () => this.#run(job);
-        if (sessionToken) {
-            // Work for one agent keeps its order.
-            const next = (this.chains.get(sessionToken) || Promise.resolve()).then(start, start);
-            this.chains.set(sessionToken, next);
-            next.then(() => {
-                if (this.chains.get(sessionToken) === next) {
-                    this.chains.delete(sessionToken);
+        return recorded;
+    }
+
+    // Runs due jobs until none is left. Jobs that share an ordering key run one
+    // at a time, oldest first; everything else runs in parallel.
+    async #drain() {
+        this.#pumping = true;
+        try {
+            while (this.#wanted && !this.stopped) {
+                this.#wanted = false;
+                for (;;) {
+                    const job = await this.jobs.next(this.#active);
+                    if (!job) {
+                        break;
+                    }
+                    if (job.orderKey !== null) {
+                        this.#active.add(job.orderKey);
+                    }
+                    await this.jobs.running(job.id);
+                    this.#run(job)
+                        .catch((error) => this.logger.error(`Salesforce bridge lost ${job.id}: ${error.message}`))
+                        .finally(() => {
+                            if (job.orderKey !== null) {
+                                this.#active.delete(job.orderKey);
+                            }
+                            this.kick();
+                        });
                 }
-            }, () => {});
-        } else {
-            queueMicrotask(start);
+            }
+        } finally {
+            this.#pumping = false;
         }
-        return true;
+        if (this.stopped) {
+            return;
+        }
+        // A job waiting for a later attempt is looked at again when it is due,
+        // even if the timer that was set for it has already fired.
+        const due = await this.jobs.nextRunAt();
+        if (due !== null) {
+            this.#schedule(Math.max(due, this.now() + POLL_MS));
+        }
     }
 
     // Retries transient failures with backoff and gives up on the rest. A job
-    // stays keyed while it waits, so duplicate deliveries join it instead of
-    // starting a second one.
+    // that waits for a retry keeps its place, so duplicate deliveries join it
+    // instead of starting a second one.
     async #run(job) {
-        for (;;) {
-            try {
-                const outcome = await job.run(job);
-                this.jobs.delete(job.key);
-                // A parked event hands its settlement to the pending list.
-                if (outcome !== PARKED) {
-                    this.#settle(job);
-                }
+        let outcome;
+        try {
+            outcome = await this.#execute(job);
+        } catch (error) {
+            const attempts = job.attempts + 1;
+            if (this.#retryable(error) && attempts < this.maxAttempts) {
+                const runAt = this.now() + this.#delay(attempts);
+                await this.jobs.retry(job.id, attempts, runAt);
+                this.#schedule(runAt);
                 return;
-            } catch (error) {
-                job.attempts += 1;
-                if (job.cancelled || !this.#retryable(error) || job.attempts >= this.maxAttempts) {
-                    this.jobs.delete(job.key);
-                    this.logger.error(`Salesforce bridge dropped ${job.key} after ${job.attempts} attempt(s): ${error.message}`);
-                    // Work abandoned by a shutdown is not settled, so it is replayed on restart.
-                    if (!this.stopped) {
-                        this.#settle(job);
-                    }
-                    return;
-                }
-                await new Promise((resolve) => {
-                    job.timer = setTimeout(resolve, this.#delay(job.attempts));
-                    job.timer.unref?.();
-                });
-                job.timer = null;
-                if (job.cancelled) {
-                    this.jobs.delete(job.key);
-                    return;
-                }
             }
+            await this.jobs.done(job.id);
+            this.logger.error(`Salesforce bridge dropped ${job.id} after ${attempts} attempt(s): ${error.message}`);
+            return;
         }
+        if (outcome === PARKED) {
+            await this.jobs.park(job.id);
+            return;
+        }
+        await this.jobs.done(job.id);
     }
 
-    #settle(job) {
-        const settlers = job.settlers;
-        job.settlers = [];
-        for (const settle of settlers) {
-            settle();
+    async #execute(job) {
+        const { event } = job;
+        if (job.kind === 'inbound') {
+            // Nothing is ever forwarded with a session that has logged out or expired.
+            const session = await this.sessionStore.getByKey(job.orderKey);
+            return (session && this.#allowed(session)) ? this.handleInbound(session, event) : null;
         }
+        if (job.kind === 'ack') {
+            return this.handleDeliveryStatus(event);
+        }
+        return this.#sendSfdcEvent(event);
     }
 
-    #cancel(job) {
-        job.cancelled = true;
-        clearTimeout(job.timer);
+    // One timer for the earliest moment any job is due.
+    #schedule(runAt) {
+        if (runAt === null || runAt === undefined || this.stopped) {
+            return;
+        }
+        if (this.#timer && this.#timer.at <= runAt) {
+            return;
+        }
+        clearTimeout(this.#timer?.handle);
+        const handle = setTimeout(() => {
+            this.#timer = null;
+            this.kick();
+        }, Math.max(0, runAt - this.now()));
+        handle.unref?.();
+        this.#timer = { handle, at: runAt };
     }
 
     #delay(attempt) {

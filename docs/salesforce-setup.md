@@ -103,4 +103,4 @@ See [Messaging guide](messaging.md) for the complete payload model, attachment h
 
 ## 8. Verify before enabling users
 
-Run the [live verification checklist](verification.md) with a scratch org and the dedicated VoiceML test-number inventory. Confirm media in both directions and verify recording/transcript state on the Salesforce Voice Call, not just in browser logs. Do not roll out to a production contact center until those checks pass and durable session/callback storage is deployed.
+Run the [live verification checklist](verification.md) with a scratch org and the dedicated VoiceML test-number inventory. Confirm media in both directions and verify recording/transcript state on the Salesforce Voice Call, not just in browser logs. Do not roll out to a production contact center until those checks pass. Give the connector a persistent `STATE_DATABASE_PATH` and a `STATE_ENCRYPTION_KEY` from your secret manager before that rollout: without them it refuses to start.

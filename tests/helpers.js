@@ -1,6 +1,7 @@
 import { vi } from 'vitest';
 import { EventEmitter } from '../src/events.js';
 import { VoiceMLSdk } from '../src/voiceml-sdk.js';
+import { openState } from '../server/state-db.js';
 
 export const ACCOUNT_SID = 'AC11111111111111111111111111111111';
 export const CALL_SID = 'CAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -9,6 +10,14 @@ export const CALLER_ID = '+18025550191';
 export const CUSTOMER_NUMBER = '+16315550100';
 export const AGENT_ID = '005000000000000AAA';
 export const VOICE_CALL_ID = '0LQ000000000000AAA';
+// The key the tests seal their state databases with, independent of every other test secret.
+export const STATE_ENCRYPTION_KEY = 'test-only-state-encryption-key-0123456789abcdef';
+
+// A state database for one test. In memory unless a path is given, so nothing
+// is left on disk; a path is what a restart test reopens.
+export function testState(filePath = ':memory:') {
+    return openState({ filePath, encryptionKey: STATE_ENCRYPTION_KEY });
+}
 
 export function tenant() {
     return {

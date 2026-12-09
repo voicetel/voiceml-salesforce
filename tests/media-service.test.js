@@ -4,18 +4,29 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { MediaService } from '../server/media-service.js';
 import { SessionStore } from '../server/session-store.js';
-import { sessionCredentials } from './helpers.js';
+import { sessionCredentials, testState } from './helpers.js';
+
+const drain = async (stream) => {
+    let text = '';
+    for await (const chunk of stream) {
+        text += chunk.toString();
+    }
+    return text;
+};
 
 describe('MMS media service', () => {
     let directory;
+    let state;
     let service;
     let sessions;
     let session;
     beforeEach(async () => {
         directory = await mkdtemp(path.join(tmpdir(), 'voiceml-media-test-'));
-        sessions = new SessionStore();
-        session = sessions.create(sessionCredentials());
+        state = await testState();
+        sessions = new SessionStore({ state });
+        session = await sessions.create(sessionCredentials());
         service = new MediaService({
+            state,
             directory,
             maxBytes: 8,
             publicBaseUrl: 'https://connector.example.com',
@@ -24,6 +35,7 @@ describe('MMS media service', () => {
         });
     });
     afterEach(async () => {
+        await state.close();
         await rm(directory, { recursive: true, force: true });
     });
 
@@ -36,9 +48,10 @@ describe('MMS media service', () => {
         expect(uploaded.sid).toMatch(/^ME[0-9a-f]{32}$/);
         expect(uploaded.source_url).toContain('/api/public/recordings/');
         expect(uploaded.content_type).toBe('text/plain');
-        expect(service.originalUpload(uploaded.source_url)).toEqual(uploaded);
+        expect(await service.originalUpload(uploaded.source_url)).toEqual(uploaded);
+        expect(await service.originalUpload('https://connector.example.com/api/public/recordings/none/content')).toBeNull();
         const grantId = new URL(uploaded.source_url).pathname.split('/').at(-2);
-        const grant = sessions.getRecordingGrant(grantId);
+        const grant = await sessions.getRecordingGrant(grantId);
         expect(grant.kind).toBe('upload');
         const full = await service.serveUpload(grant);
         expect(full.status).toBe(200);
@@ -70,20 +83,13 @@ describe('MMS media service', () => {
             originalname: 'small.txt',
         }, sessions);
         const grantId = new URL(uploaded.source_url).pathname.split('/').at(-2);
-        const grant = sessions.getRecordingGrant(grantId);
+        const grant = await sessions.getRecordingGrant(grantId);
         await expect(service.serveUpload(grant, 'bytes=99-100')).rejects.toThrow('not satisfiable');
     });
 
     it('answers 404 for a file that is gone and honours a suffix range', async () => {
-        const drain = async (stream) => {
-            let text = '';
-            for await (const chunk of stream) {
-                text += chunk.toString();
-            }
-            return text;
-        };
         const uploaded = await service.upload(session.sessionToken, session, { buffer: Buffer.from('abcdef'), mimetype: 'text/plain', originalname: 'tail.txt' }, sessions);
-        const grant = sessions.getRecordingGrant(new URL(uploaded.source_url).pathname.split('/').at(-2));
+        const grant = await sessions.getRecordingGrant(new URL(uploaded.source_url).pathname.split('/').at(-2));
         const tail = await service.serveUpload(grant, 'bytes=-2');
         expect(tail.status).toBe(206);
         expect(tail.headers['Content-Range']).toBe('bytes 4-5/6');
@@ -98,19 +104,38 @@ describe('MMS media service', () => {
         await utimes(old.filePath, past, past);
         const recent = await service.upload(session.sessionToken, session, { buffer: Buffer.from('new'), mimetype: 'text/plain', originalname: 'new.txt' }, sessions);
         expect(await service.sweepExpired({ retentionSeconds: 60 })).toBe(1);
-        expect(service.originalUpload(old.source_url)).toBeNull();
-        expect(service.originalUpload(recent.source_url)).toBe(recent);
+        expect(await service.originalUpload(old.source_url)).toBeNull();
+        expect(await service.originalUpload(recent.source_url)).toEqual(recent);
         expect(await service.sweepExpired({ retentionSeconds: 60 })).toBe(0);
     });
 
-    it('keeps only a bounded number of tracked uploads', async () => {
-        const bounded = new MediaService({ directory, maxBytes: 64, publicBaseUrl: 'https://connector.example.com', secret: 'test-secret', ttlSeconds: 60, maxTracked: 2 });
-        const file = (name) => ({ buffer: Buffer.from(name), mimetype: 'text/plain', originalname: `${name}.txt` });
-        const first = await bounded.upload(session.sessionToken, session, file('1'), sessions);
-        await bounded.upload(session.sessionToken, session, file('2'), sessions);
-        await bounded.upload(session.sessionToken, session, file('3'), sessions);
-        expect(bounded.originalUploads.size).toBe(2);
-        expect(bounded.originalUpload(first.source_url)).toBeNull();
+    it('remembers an upload across a restart, so its link still resolves', async () => {
+        const filePath = path.join(directory, 'state.sqlite');
+        const media = path.join(directory, 'media');
+        const options = { maxBytes: 64, publicBaseUrl: 'https://connector.example.com', secret: 'test-secret', ttlSeconds: 60 };
+        const before = await testState(filePath);
+        const beforeSessions = new SessionStore({ state: before });
+        const beforeSession = await beforeSessions.create(sessionCredentials());
+        const uploaded = await new MediaService({ state: before, directory: media, ...options }).upload(beforeSession.sessionToken, beforeSession, {
+            buffer: Buffer.from('abcdefgh'),
+            mimetype: 'text/plain',
+            originalname: 'notes.txt',
+        }, beforeSessions);
+        await before.close();
+
+        const after = await testState(filePath);
+        try {
+            const afterSessions = new SessionStore({ state: after });
+            const again = new MediaService({ state: after, directory: media, ...options });
+            expect(await again.originalUpload(uploaded.source_url)).toEqual(uploaded);
+            // The carrier may fetch the attachment after the restart.
+            const grant = await afterSessions.getRecordingGrant(new URL(uploaded.source_url).pathname.split('/').at(-2));
+            expect(await drain((await again.serveUpload(grant)).stream)).toBe('abcdefgh');
+            await afterSessions.destroy(beforeSession.sessionToken);
+            expect(await afterSessions.getRecordingGrant(new URL(uploaded.source_url).pathname.split('/').at(-2))).toMatchObject({ kind: 'upload' });
+        } finally {
+            await after.close();
+        }
     });
 
     it('never serves a file outside its own directory, whatever a grant names', async () => {
@@ -120,7 +145,7 @@ describe('MMS media service', () => {
 
     it('serves only passive types inline and never lets served media run script', async () => {
         const uploaded = await service.upload(session.sessionToken, session, { buffer: Buffer.from('%PDF-1'), mimetype: 'application/pdf', originalname: 'quote"x.pdf' }, sessions);
-        const grant = sessions.getRecordingGrant(new URL(uploaded.source_url).pathname.split('/').at(-2));
+        const grant = await sessions.getRecordingGrant(new URL(uploaded.source_url).pathname.split('/').at(-2));
         const served = await service.serveUpload(grant);
         served.stream.destroy();
         expect(served.headers['Content-Type']).toBe('application/pdf');
@@ -128,10 +153,12 @@ describe('MMS media service', () => {
         expect(served.headers['Content-Security-Policy']).toContain('sandbox');
     });
 
-    it('views a claimed upload as remote media unless the connector stored it itself', () => {
+    it('views a claimed upload as remote media unless the connector stored it itself', async () => {
         const forged = { sourceUrl: 'https://connector.example.com/x', filePath: '/etc/passwd', storage: 'upload', contentType: 'text/html' };
-        service.grantForView(session.sessionToken, session, forged, sessions);
-        const [grant] = sessions.recordingGrants.values();
+        await service.grantForView(session.sessionToken, session, forged, sessions);
+        const grants = await state.all('SELECT value FROM grants');
+        expect(grants).toHaveLength(1);
+        const grant = state.open(grants[0].value);
         expect(grant.kind).toBe('remote');
         expect(grant.filePath).toBeUndefined();
         expect(grant.contentType).toBeUndefined();
