@@ -13,6 +13,8 @@ const destination = document.getElementById('destination');
 const dialButton = document.getElementById('dial');
 const answerButton = document.getElementById('answer');
 const muteButton = document.getElementById('mute');
+const holdButton = document.getElementById('hold');
+let pendingHoldCall = null;
 const hangupButton = document.getElementById('hangup');
 const logoutButton = document.getElementById('logout');
 const isStandalone = window.parent === window;
@@ -67,7 +69,10 @@ function currentCall() {
 
 function updateControls() {
     const call = currentCall();
-    if (isStandalone) {
+    if (softphone.blockedElsewhere && !sdk.ready) {
+        standaloneControls.hidden = !isStandalone;
+        status.textContent = 'VoiceML is active in another tab or window for this agent. This tab takes over when that one closes or signs out.';
+    } else if (isStandalone) {
         standaloneControls.hidden = false;
         if (!sdk.initialized) {
             status.textContent = 'VoiceML connector loaded. Sign in to enable calling.';
@@ -84,6 +89,8 @@ function updateControls() {
         button.disabled = !call;
     }
     muteButton.textContent = call?.callInfo.isMuted ? 'Unmute' : 'Mute';
+    holdButton.disabled = !call?.callInfo.holdEnabled || pendingHoldCall === call;
+    holdButton.textContent = call?.callInfo.isOnHold ? 'Resume' : 'Hold';
     logoutButton.hidden = !api.hasSession;
     logoutButton.disabled = loginPending;
     dialButton.disabled = loginPending || Boolean(call) || !sdk.ready;
@@ -93,10 +100,11 @@ async function runAction(action) {
     try {
         await action();
     } catch (error) {
-        setStatus(error);
-    } finally {
         updateControls();
+        setStatus(error);
+        return;
     }
+    updateControls();
 }
 
 dialButton.addEventListener('click', () => runAction(async () => {
@@ -113,13 +121,25 @@ muteButton.addEventListener('click', () => runAction(async () => {
         await sdk.mute(call);
     }
 }));
+holdButton.addEventListener('click', () => runAction(async () => {
+    const call = currentCall();
+    if (!call?.callInfo.holdEnabled || pendingHoldCall === call) return;
+    pendingHoldCall = call;
+    updateControls();
+    try {
+        if (call.callInfo.isOnHold) await sdk.resume(call);
+        else await sdk.hold(call);
+    } finally {
+        if (pendingHoldCall === call) pendingHoldCall = null;
+    }
+}));
 hangupButton.addEventListener('click', () => runAction(async () => {
     await sdk.endCall(currentCall());
 }));
 logoutButton.addEventListener('click', () => runAction(async () => {
     await sdk.logout();
 }));
-for (const eventName of ['incoming', 'connected', 'ended', 'error', 'unregistered', 'registered']) {
+for (const eventName of ['incoming', 'connected', 'ended', 'error', 'unregistered', 'registered', 'blocked']) {
     softphone.on(eventName, (event) => {
         if (eventName === 'error' && event.error?.message) {
             status.textContent = event.error.message;

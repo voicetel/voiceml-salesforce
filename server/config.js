@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { DEFAULT_ICE_SERVERS } from '../src/ice-servers.js';
@@ -139,10 +140,73 @@ function rtcTokenTtl(value) {
     return ttlSeconds;
 }
 
+const HOST_NAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+// The one-label managed form the RTC SDK derives an edge for by itself.
+const MANAGED_DOMAIN = /^[a-z0-9-]+\.vml\.voice\.tel$/i;
+
+// The SIP edge an agent's Device connects to: the configured server, or the
+// SDK's default for a managed domain. Null means the SDK derives it from the
+// token's account (`<account>.vml.voice.tel`).
+export function agentSipOrigin(agent) {
+    if (agent?.sipServer) {
+        return new URL(agent.sipServer).origin.replace(/^https?:/, 'wss:');
+    }
+    if (agent?.sipDomain && MANAGED_DOMAIN.test(agent.sipDomain)) {
+        return `wss://${agent.sipDomain.toLowerCase()}:8443`;
+    }
+    return null;
+}
+
+// Optional trusted SIP registration target for an agent. The access token is
+// presented to this edge, so it comes only from server configuration.
+function agentSip(identity, agent) {
+    const result = {};
+    if (agent.sipDomain !== undefined && agent.sipDomain !== null && agent.sipDomain !== '') {
+        if (typeof agent.sipDomain !== 'string' || !HOST_NAME.test(agent.sipDomain.trim())) {
+            throw new Error(`VOICEML_AGENTS entry ${identity} sipDomain must be a host name such as tenant.vml.voice.tel`);
+        }
+        result.sipDomain = agent.sipDomain.trim().toLowerCase();
+    }
+    if (agent.sipServer !== undefined && agent.sipServer !== null && agent.sipServer !== '') {
+        let url;
+        try {
+            url = new URL(agent.sipServer);
+        } catch {
+            url = null;
+        }
+        if (!url || url.protocol !== 'wss:' || url.username || url.password || url.search || url.hash) {
+            throw new Error(`VOICEML_AGENTS entry ${identity} sipServer must be a wss:// URL without credentials, query or fragment`);
+        }
+        result.sipServer = url.href.replace(/\/$/, '');
+    }
+    if (result.sipDomain && !result.sipServer && !MANAGED_DOMAIN.test(result.sipDomain)) {
+        throw new Error(`VOICEML_AGENTS entry ${identity} needs sipServer: the RTC SDK derives an edge only for <label>.vml.voice.tel domains`);
+    }
+    return result;
+}
+
+// VOICEML_AGENTS holds the JSON itself; VOICEML_AGENTS_FILE names a file that
+// does (as written by `npm run agents`). Setting both is ambiguous and refused.
+function agentsSetting(env) {
+    const inline = (env.VOICEML_AGENTS || '').trim();
+    const file = (env.VOICEML_AGENTS_FILE || '').trim();
+    if (inline && file) {
+        throw new Error('Set VOICEML_AGENTS or VOICEML_AGENTS_FILE, not both');
+    }
+    if (!file) {
+        return inline;
+    }
+    try {
+        return readFileSync(path.resolve(file), 'utf8');
+    } catch (error) {
+        throw new Error(`VOICEML_AGENTS_FILE could not be read: ${error.code || error.message}`);
+    }
+}
+
 // Agent RTC credentials live only in server configuration. The access-key hash
 // authenticates the login; the remaining fields bind that login to one account,
-// identity, signing key and outgoing application.
-function agents(value) {
+// identity, signing key, outgoing application and optional SIP edge.
+export function parseAgents(value) {
     const text = (value || '').trim();
     if (!text) {
         return new Map();
@@ -184,6 +248,7 @@ function agents(value) {
             signingKeySecret: agent.signingKeySecret,
             outgoingApplicationSid: agent.outgoingApplicationSid,
             accessKeySha256: accessKeyHash,
+            ...agentSip(identity, agent),
         });
         owners.set(canonicalSid, identity);
         accessKeyOwners.set(accessKeyHash, identity);
@@ -219,7 +284,7 @@ export function loadConfig(env = process.env) {
             : ['https://voiceml.voicetel.com'],
         // Empty allows any VoiceML account that can sign in to the allowed hosts.
         voicemlAllowedAccountSids: list(env.VOICEML_ALLOWED_ACCOUNT_SIDS),
-        voicemlAgents: agents(env.VOICEML_AGENTS),
+        voicemlAgents: parseAgents(agentsSetting(env)),
         recordingLinkSecret: signedLinkSecret(env.RECORDING_LINK_SECRET),
         recordingLinkTtlSeconds: positiveInteger(env.RECORDING_LINK_TTL_SECONDS, 300, 'RECORDING_LINK_TTL_SECONDS'),
         mediaStorageDir: path.resolve(env.MEDIA_STORAGE_DIR || 'data/media'),

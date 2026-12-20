@@ -11,6 +11,7 @@ import {
     HangupResult,
     InitResult,
     LogoutResult,
+    HoldToggleResult,
     MuteToggleResult,
     Phone,
     PhoneContactsResult,
@@ -25,6 +26,7 @@ import {
 import { activePhoneCalls, makePhoneCall } from './call-model.js';
 import { normalizeAgent, normalizeDestination, normalizeTenant } from './config.js';
 import { ConnectorError, requireCondition, VOICE_ERROR_TYPE } from './errors.js';
+import { DEVICE_ACTIVE_ELSEWHERE } from './softphone/tab-lock.js';
 
 const TERMINAL_REASON = 'ended';
 
@@ -41,6 +43,7 @@ function recordingSidFromUrl(value) {
 export class VoiceMLSdk {
     #authGeneration = 0;
     #logoutPromise = null;
+    #takeover = null;
 
     constructor({
         api,
@@ -56,6 +59,7 @@ export class VoiceMLSdk {
         logoutTimeoutMs = 10000,
         setTimer = (callback, milliseconds) => setTimeout(callback, milliseconds),
         clearTimer = (timer) => clearTimeout(timer),
+        orphanCleanupTimeoutMs = 5000,
     } = {}) {
         if (!api || !softphone) {
             throw new Error('api and softphone are required');
@@ -71,6 +75,7 @@ export class VoiceMLSdk {
         this.logoutTimeoutMs = logoutTimeoutMs;
         this.setTimer = setTimer;
         this.clearTimer = clearTimer;
+        this.orphanCleanupTimeoutMs = orphanCleanupTimeoutMs;
         this.calls = new Map();
         this.sessions = new Map();
         this.callCenterConfig = {};
@@ -159,6 +164,77 @@ export class VoiceMLSdk {
         return activated !== false && this.#registered();
     }
 
+    // A tab closed or reloaded mid-call leaves its Salesforce Voice Call marked
+    // active. Once this tab holds the agent's Device, and before it accepts a
+    // call, the backend closes those. Bounded: activation never waits long on it.
+    async #closeOrphans(tenant) {
+        if (!tenant || typeof this.api.closeOrphanedVoiceCalls !== 'function') {
+            return;
+        }
+        const keep = [...this.calls.values()]
+            .map((record) => record.phoneCall.callAttributes?.voiceCallId)
+            .filter(Boolean);
+        let timer = null;
+        try {
+            await Promise.race([
+                this.api.closeOrphanedVoiceCalls(tenant, keep),
+                new Promise((resolve) => {
+                    timer = this.setTimer(resolve, this.orphanCleanupTimeoutMs);
+                    timer?.unref?.();
+                }),
+            ]);
+        } catch (error) {
+            console.warn('VoiceML connector could not close orphaned Voice Calls:', error?.message || error);
+        } finally {
+            if (timer !== null) {
+                this.clearTimer(timer);
+            }
+        }
+    }
+
+    #cancelTakeover() {
+        this.#takeover?.abort();
+        this.#takeover = null;
+    }
+
+    // Another tab holds this agent's Device. Wait for it to let go (closed,
+    // reloaded or signed out), then register here and report the login.
+    #awaitTakeover(generation) {
+        const identity = this.softphone.configuration?.identity;
+        if (!identity || typeof this.softphone.waitForDeviceAvailable !== 'function') {
+            return;
+        }
+        this.#cancelTakeover();
+        const controller = new AbortController();
+        this.#takeover = controller;
+        const attempt = async () => {
+            await this.softphone.waitForDeviceAvailable(identity, { signal: controller.signal });
+            if (this.#takeover !== controller || generation !== this.#authGeneration || !this.api.hasSession) {
+                return;
+            }
+            try {
+                const started = await this.softphone.start(this.softphone.configuration, { deferActivation: true });
+                if (started === false || this.#takeover !== controller || generation !== this.#authGeneration) {
+                    return;
+                }
+            } catch (error) {
+                if (error?.code === DEVICE_ACTIVE_ELSEWHERE && this.#takeover === controller) {
+                    // A third tab won the race; keep waiting behind it.
+                    await attempt();
+                    return;
+                }
+                if (this.#takeover === controller && generation === this.#authGeneration) {
+                    this.#takeover = null;
+                    this.loginFailed(error);
+                }
+                return;
+            }
+            this.#takeover = null;
+            await this.completeLogin({ skipStart: true });
+        };
+        attempt().catch(() => {});
+    }
+
     #staleInitResult() {
         return new InitResult({ showLogin: !this.api.hasSession || !this.softphone.ready });
     }
@@ -169,6 +245,7 @@ export class VoiceMLSdk {
             await logout;
         }
         const generation = ++this.#authGeneration;
+        this.#cancelTakeover();
         const nextConfig = callCenterConfig || {};
         const tenant = normalizeTenant(nextConfig);
         const agent = normalizeAgent(nextConfig, this.softphone.configuration || {});
@@ -184,6 +261,10 @@ export class VoiceMLSdk {
                 this.callCenterConfig = nextConfig;
                 this.tenant = tenant;
                 this.agent = agent;
+                await this.#closeOrphans(tenant);
+                if (generation !== this.#authGeneration) {
+                    return this.#staleInitResult();
+                }
                 if (!this.#activateSoftphone()) {
                     throw new Error('VoiceML Device could not be activated');
                 }
@@ -192,6 +273,9 @@ export class VoiceMLSdk {
             } catch (error) {
                 if (generation !== this.#authGeneration) {
                     return this.#staleInitResult();
+                }
+                if (error?.code === DEVICE_ACTIVE_ELSEWHERE) {
+                    this.#awaitTakeover(generation);
                 }
                 this.callCenterConfig = nextConfig;
                 this.tenant = tenant;
@@ -232,6 +316,10 @@ export class VoiceMLSdk {
                 throw new Error('VoiceML Device is not registered');
             }
             this.agent = agent;
+            await this.#closeOrphans(this.tenant);
+            if (generation !== this.#authGeneration) {
+                return 'superseded';
+            }
             if (!this.#activateSoftphone()) {
                 throw new Error('VoiceML Device could not be activated');
             }
@@ -265,6 +353,7 @@ export class VoiceMLSdk {
         // Once logout starts, newer init/login operations wait for it. The old
         // server session must never be reused after the server revoked it.
         this.#authGeneration += 1;
+        this.#cancelTakeover();
         const operation = this.#performLogout();
         this.#logoutPromise = operation;
         const clear = () => {
@@ -575,9 +664,15 @@ export class VoiceMLSdk {
             return;
         }
         const record = this.#newRecord(Constants.CALL_TYPE.INBOUND, event.from, event.providerCallId, event.additionalFields);
+        record.accountSid = event.accountSid || null;
         this.#bindSession(record, event.sessionId, event.providerCallId);
         try {
-            const voiceCall = this.tenant ? await this.api.createVoiceCall(this.tenant, this.#voiceCallPayload(record, 'Inbound')) : null;
+            // The backend refuses a Voice Call for a leg of another account.
+            const payload = {
+                ...this.#voiceCallPayload(record, 'Inbound'),
+                ...(record.accountSid ? { accountSid: record.accountSid } : {}),
+            };
+            const voiceCall = this.tenant ? await this.api.createVoiceCall(this.tenant, payload) : null;
             record.phoneCall.callAttributes.voiceCallId = voiceCall?.voiceCallId;
             if (record.phoneCall.state === Constants.CALL_STATE.ENDED) {
                 // The caller can cancel while SCRT creation is in flight. The
@@ -616,6 +711,7 @@ export class VoiceMLSdk {
         }
         record.answeredAt ||= this.now();
         record.phoneCall.state = Constants.CALL_STATE.CONNECTED;
+        record.phoneCall.callInfo.holdEnabled = true;
         record.phoneCall.callInfo.callStateTimestamp = record.answeredAt;
     }
 
@@ -687,6 +783,8 @@ export class VoiceMLSdk {
     async #finalizeCall(record, reason, agentStatus) {
         record.endedAt ||= this.now();
         record.phoneCall.state = Constants.CALL_STATE.ENDED;
+        record.phoneCall.callInfo.holdEnabled = false;
+        record.phoneCall.callInfo.isOnHold = false;
         record.phoneCall.reason = reason;
         record.phoneCall.agentStatus = agentStatus;
         record.phoneCall.callInfo.callStateTimestamp = record.endedAt;
@@ -752,18 +850,34 @@ export class VoiceMLSdk {
         return new MuteToggleResult({ isMuted, call: record.phoneCall, isGlobal: true });
     }
 
-    async hold() {
-        throw new ConnectorError(
-            'Hold is not supported by the official VoiceML RTC SDK',
-            VOICE_ERROR_TYPE.CAN_NOT_TOGGLE_HOLD,
-        );
+    async hold(call) {
+        return this.#setHeld(call, true);
     }
 
-    async resume() {
-        throw new ConnectorError(
-            'Resume is not supported by the official VoiceML RTC SDK',
-            VOICE_ERROR_TYPE.CAN_NOT_RESUME_CALL,
-        );
+    async resume(call) {
+        return this.#setHeld(call, false);
+    }
+
+    async #setHeld(call, onHold) {
+        const type = onHold ? VOICE_ERROR_TYPE.CAN_NOT_TOGGLE_HOLD : VOICE_ERROR_TYPE.CAN_NOT_RESUME_CALL;
+        const record = this.#record(call);
+        const { phoneCall } = record;
+        requireCondition(phoneCall.callInfo.holdEnabled, 'Hold requires a connected call', type);
+        requireCondition(!record.holdPending, 'A hold change is already pending', type);
+        record.holdPending = true;
+        try {
+            const held = await this.softphone.hold(record.sessionId, onHold);
+            requireCondition(this.calls.get(record.callId) === record && phoneCall.callInfo.holdEnabled,
+                'Call ended during hold change', type);
+            requireCondition(held === onHold, 'VoiceML did not confirm the hold change', type);
+            phoneCall.callInfo.isOnHold = held;
+            return new HoldToggleResult({ calls: [phoneCall], isCustomerOnHold: held, isCallMerged: false });
+        } catch (error) {
+            if (error instanceof ConnectorError && error.type === type) throw error;
+            throw new ConnectorError(onHold ? 'Unable to hold call' : 'Unable to resume call', type, { cause: error });
+        } finally {
+            record.holdPending = false;
+        }
     }
 
     async sendDigits(digits) {

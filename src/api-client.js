@@ -75,6 +75,12 @@ export class ConnectorApi {
         return this.request('/scv/voice-calls', { method: 'POST', tenant, body: call });
     }
 
+    // Closes this agent's Voice Calls left active by a tab that is gone. `keep`
+    // lists the Voice Calls this tab still tracks.
+    closeOrphanedVoiceCalls(tenant, keep = []) {
+        return this.request('/scv/voice-calls/close-orphans', { method: 'POST', tenant, body: { keep } });
+    }
+
     updateVoiceCall(tenant, voiceCallId, update) {
         return this.request(`/scv/voice-calls/${encodeURIComponent(voiceCallId)}`, {
             method: 'PATCH',

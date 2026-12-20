@@ -29,7 +29,7 @@ customLoginUrl  = https://127.0.0.1:8080/login.html
 
 Before deploying to a shared org, replace both with the externally reachable HTTPS origin. Keep `/login.html` on the same origin as the connector. `clientAuthMode=Custom` matches the per-agent login page; `serverAuthMode=None` means SCRT calls are signed by this connector backend rather than Salesforce OAuth.
 
-Optional partner capabilities are disabled because this slice does not include their required Apex integrations. Do not enable them in the XML until real implementations exist. Hold/resume is also intentionally disabled: the official VoiceML RTC SDK 0.4.0 does not provide it, and the connector sets `holdEnabled=false` and returns typed errors if those methods are called.
+Optional partner capabilities are disabled because this slice does not include their required Apex integrations. Do not enable them in the XML until real implementations exist. Hold and resume use VoiceML RTC SDK 0.4.2 (hold was added in 0.4.1; 0.4.2 fixes holds the platform never received) on connected calls and require no additional XML settings.
 
 ## 3. Create or select a Dev Hub/org
 
@@ -97,6 +97,15 @@ Configure the server before giving an agent login credentials. For every Salesfo
    ```
 
    Never put the raw key in `VOICEML_AGENTS` or browser storage, and do not use a human password. At login the server looks up the identity, requires the account to match, SHA-256 hashes the supplied `agentAccessKey`, and timing-safe compares it with `accessKeySha256`. Distinct SK keys are required, but the actual impersonation boundary is this access-key check plus the server-side identity/account/key/application binding.
+
+   Alternatively, manage the entries in a file with the CLI and point `VOICEML_AGENTS_FILE` at it. The CLI generates the access key, stores only its hash and validates every write:
+
+   ```bash
+   VOICEML_SIGNING_KEY_SECRET='<SK secret>' npm run agents -- add agent_1 --file data/agents.json \
+     --account AC<32-hex> --signing-key SK<32-hex> --application AP<32-hex>
+   ```
+
+   To register an agent on a specific SIP domain rather than the account-derived `<account-sid>.vml.voice.tel`, add `--sip-domain` (and `--sip-server wss://…` for a domain outside `<label>.vml.voice.tel`), or the `sipDomain`/`sipServer` fields. Registration for the identity must be enabled on that domain in VoiceML.
 
 2. **Give the agent exactly six login fields.** The form asks for `accountSid`, REST `apiKey`, `baseUrl`, `identity`, `agentAccessKey`, and `callerId`. Use an authorized E.164 caller ID. The session-creation request uses the first five; `callerId` remains public tab-scoped call configuration and is supplied as outgoing `From`. The REST API key is validated/used by the backend and cleared from the form; the raw agent access key is also cleared. Neither is persisted in browser storage. The sealed server-side session stores the REST key, signing secret and `accessKeySha256`, while `SessionStore`’s public return never exposes them.
 

@@ -56,6 +56,7 @@ export class FakeSoftphone extends EventEmitter {
         this.decline = vi.fn(async () => {});
         this.end = vi.fn(async () => {});
         this.mute = vi.fn(async () => {});
+        this.hold = vi.fn(async (_sessionId, held) => held);
         this.sendDigits = vi.fn(async () => {});
         this.updateIceServers = vi.fn(() => true);
     }
@@ -69,6 +70,7 @@ export function fakeApi() {
         config: vi.fn(async () => ({ iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'turn:turn.cloudflare.com:3478?transport=udp', username: 'cf-user', credential: 'cf-pass' }] })),
         createVoiceCall: vi.fn(async () => ({ voiceCallId: VOICE_CALL_ID })),
         updateVoiceCall: vi.fn(async () => ({ success: true })),
+        closeOrphanedVoiceCalls: vi.fn(async () => ({ closed: [], failed: [] })),
         createTranscript: vi.fn(async () => ({ result: 'created' })),
         sendRealtimeTranscript: vi.fn(async () => ({ result: 'created' })),
         startRecording: vi.fn(async () => ({ sid: RECORDING_SID, status: 'in-progress' })),

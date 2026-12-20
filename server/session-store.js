@@ -17,6 +17,14 @@ function key(value) {
     return digest(value).toString('hex');
 }
 
+// An active Voice Call nobody closed is forgotten after a day.
+const ACTIVE_VOICE_CALL_TTL_MS = 24 * 60 * 60 * 1000;
+
+// The agent behind a session, independent of the session itself.
+function agentKey(session) {
+    return key(`${String(session.accountSid || '').toLowerCase()}:${session.identity || ''}`);
+}
+
 function token() {
     return randomBytes(32).toString('base64url');
 }
@@ -45,6 +53,8 @@ export class SessionStore {
         signingKeySecret,
         outgoingApplicationSid,
         accessKeySha256,
+        sipDomain,
+        sipServer,
     }, { ttlSeconds = this.ttlSeconds } = {}) {
         const sessionToken = token();
         const csrfToken = token();
@@ -72,6 +82,8 @@ export class SessionStore {
                 signingKeySecret,
                 outgoingApplicationSid,
                 accessKeySha256,
+                ...(sipDomain ? { sipDomain } : {}),
+                ...(sipServer ? { sipServer } : {}),
             }),
             time,
             expiresAt,
@@ -154,6 +166,45 @@ export class SessionStore {
 
     async owns(session, kind, value) {
         return Boolean(await this.state.get('SELECT 1 FROM session_owned WHERE session_key = ? AND kind = ? AND value = ?', session.key, kind, value));
+    }
+
+    // Voice Calls left active are tracked per agent, across sessions, so the
+    // agent's next registered tab can close those whose tab is gone.
+    async trackActiveVoiceCall(session, voiceCallId, tenant) {
+        const time = this.now();
+        await this.state.run(
+            'INSERT INTO active_voice_calls (voice_call_id, agent_key, session_key, tenant, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (voice_call_id) DO NOTHING',
+            voiceCallId,
+            agentKey(session),
+            session.key,
+            JSON.stringify(tenant || {}),
+            time,
+            time + ACTIVE_VOICE_CALL_TTL_MS,
+        );
+    }
+
+    async releaseActiveVoiceCall(session, voiceCallId) {
+        await this.state.run('DELETE FROM active_voice_calls WHERE voice_call_id = ? AND agent_key = ?', voiceCallId, agentKey(session));
+    }
+
+    // Every active Voice Call of the session's agent, with the stream key of
+    // the session that created it (null once that session is gone).
+    async activeVoiceCallsFor(session) {
+        const rows = await this.state.all(
+            `SELECT a.voice_call_id, a.session_key, a.tenant, a.created_at, s.stream_key
+             FROM active_voice_calls a LEFT JOIN sessions s ON s.key = a.session_key AND s.expires_at > ?
+             WHERE a.agent_key = ? AND a.expires_at > ? ORDER BY a.created_at`,
+            this.now(),
+            agentKey(session),
+            this.now(),
+        );
+        return rows.map((row) => ({
+            voiceCallId: row.voice_call_id,
+            sessionKey: row.session_key,
+            streamKey: row.stream_key || null,
+            createdAt: row.created_at,
+            tenant: JSON.parse(row.tenant),
+        }));
     }
 
     async destroy(sessionToken) {

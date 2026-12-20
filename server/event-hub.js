@@ -81,6 +81,12 @@ export class EventHub {
         stream.heartbeat.unref?.();
     }
 
+    // Whether a browser holds the stream with this key open right now. An open
+    // stream means the tab that owns the session is still alive.
+    hasLiveStream(streamKey) {
+        return Boolean(streamKey) && this.streams.has(streamKey);
+    }
+
     // Ends the agent's stream and records how far along the log it was read.
     closeStream(eventStreamToken) {
         return this.#close(streamKeyOf(eventStreamToken));

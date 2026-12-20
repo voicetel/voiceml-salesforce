@@ -7,7 +7,7 @@ import express from 'express';
 import multer from 'multer';
 import { createAccessToken, validateAccessTokenConfig } from './access-token.js';
 import { ConversationStore } from './conversation-store.js';
-import { DEFAULT_ICE_SERVERS } from './config.js';
+import { agentSipOrigin, DEFAULT_ICE_SERVERS } from './config.js';
 import { EventHub } from './event-hub.js';
 import { HttpError, requireFields, requireSid } from './http.js';
 import { MediaService, mediaResponseHeaders } from './media-service.js';
@@ -26,6 +26,9 @@ import { normalizeVoiceMLWebhook, verifyVoiceMLSignature } from './voiceml-event
 const SYNC_CONCURRENCY = 4;
 const MAX_MEDIA_URLS = 10;
 const VOICE_CALL_UPDATE_FIELD_SET = new Set(VOICE_CALL_UPDATE_FIELDS);
+// How long after startup open tabs are given to reconnect their event streams
+// before a missing stream is taken to mean the tab is gone.
+const ORPHAN_STREAM_GRACE_MS = 60000;
 
 // Fixed-window counter per client key, kept in memory and cleared every window.
 export class RateLimiter {
@@ -108,7 +111,11 @@ function requireAgentSession(config, session) {
         && agent.signingKeySid.toLowerCase() === session.signingKeySid?.toLowerCase()
         && agent.signingKeySecret === session.signingKeySecret
         && agent.outgoingApplicationSid.toLowerCase() === session.outgoingApplicationSid?.toLowerCase()
-        && agent.accessKeySha256 === session.accessKeySha256;
+        && agent.accessKeySha256 === session.accessKeySha256
+        // A Device stays bound to the SIP edge it registered with, so a changed
+        // edge needs a fresh sign-in rather than a token for the old Device.
+        && (agent.sipDomain || null) === (session.sipDomain || null)
+        && (agent.sipServer || null) === (session.sipServer || null);
     if (!unchanged) {
         throw new HttpError(403, 'VoiceML agent configuration changed; sign in again', { code: 'AGENT_CONFIGURATION_CHANGED' });
     }
@@ -179,7 +186,7 @@ function mediaUrlsOf(value) {
     return urls;
 }
 
-export function contentSecurityPolicy({ publicBaseUrl, softphoneWssOrigins = [], voicemlAllowedBaseUrls = [] } = {}) {
+export function contentSecurityPolicy({ publicBaseUrl, softphoneWssOrigins = [], voicemlAllowedBaseUrls = [], voicemlAgents = new Map() } = {}) {
     const connectOrigins = new Set();
     for (const value of [publicBaseUrl, ...voicemlAllowedBaseUrls]) {
         try {
@@ -193,7 +200,16 @@ export function contentSecurityPolicy({ publicBaseUrl, softphoneWssOrigins = [],
         }
     }
     const httpsOrigins = [...connectOrigins].map((origin) => ` ${origin}`).join('');
-    const sockets = softphoneWssOrigins.length > 0 ? softphoneWssOrigins.join(' ') : 'wss:';
+    // A restricted socket list still admits every SIP edge configured for an
+    // agent in VOICEML_AGENTS, so a custom domain cannot be silently blocked.
+    const socketOrigins = new Set(softphoneWssOrigins);
+    for (const agent of voicemlAgents?.values?.() || []) {
+        const origin = agentSipOrigin(agent);
+        if (origin) {
+            socketOrigins.add(origin);
+        }
+    }
+    const sockets = softphoneWssOrigins.length > 0 ? [...socketOrigins].join(' ') : 'wss:';
     return `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'${httpsOrigins} ${sockets}; media-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors https://*.lightning.force.com https://*.salesforce.com https://*.my.salesforce.com`;
 }
 
@@ -383,6 +399,7 @@ export function createApp({
         callCenterName: config.scvCallCenterName,
     }).filter(([, value]) => value));
     const tenantFor = (supplied) => ({ ...(supplied || {}), ...pinnedTenant });
+    const appStartedAt = sessionStore.now();
     // The telephony-integration key signs for whatever org a request names, so
     // SCRT calls run only where the deployment fixed or allowlisted the org.
     const scrtScoped = Boolean(config.scvOrgId) || (config.scvAllowedOrgIds?.size || 0) > 0 || config.scvAllowInsecureDev === true;
@@ -522,6 +539,8 @@ export function createApp({
             signingKeySecret: agent.signingKeySecret,
             outgoingApplicationSid: agent.outgoingApplicationSid,
             accessKeySha256: agent.accessKeySha256,
+            ...(agent.sipDomain ? { sipDomain: agent.sipDomain } : {}),
+            ...(agent.sipServer ? { sipServer: agent.sipServer } : {}),
         };
         validateAccessTokenConfig(rtcTokenOptions(session, config.voicemlTokenTtlSeconds));
         await voicemlClient.validateCredentials(session);
@@ -565,9 +584,16 @@ export function createApp({
         res.set('Cache-Control', 'no-store');
         requireAgentSession(config, req.voicemlSession);
         const credential = createAccessToken(rtcTokenOptions(req.voicemlSession, config.voicemlTokenTtlSeconds));
+        const { sipDomain, sipServer } = req.voicemlSession;
         res.json({
             ...credential,
             identity: req.voicemlSession.identity,
+            // The account the token is minted for: incoming calls naming another
+            // account are refused by the browser adapter.
+            accountSid: req.voicemlSession.accountSid,
+            ...(sipDomain || sipServer ? {
+                sip: { ...(sipDomain ? { domain: sipDomain } : {}), ...(sipServer ? { server: sipServer } : {}) },
+            } : {}),
             iceServers: await resolveIceServers(),
         });
     }));
@@ -790,12 +816,56 @@ export function createApp({
         if (typeof req.body.vendorCallKey !== 'string' || req.body.vendorCallKey.length > 255) {
             throw new HttpError(400, 'vendorCallKey must be a string of up to 255 characters', { code: 'INVALID_PARAMETER' });
         }
+        // The browser reports the AccountSid VoiceML put on an incoming leg. A
+        // leg for another account never becomes a Voice Call of this agent.
+        if (req.body.accountSid !== undefined && req.body.accountSid !== null) {
+            requireSid(req.body.accountSid, 'AC');
+            if (req.body.accountSid.toLowerCase() !== String(req.voicemlSession.accountSid).toLowerCase()) {
+                throw new HttpError(403, 'The call belongs to a different VoiceML account', { code: 'ACCOUNT_MISMATCH' });
+            }
+        }
         const result = await scvClient.createVoiceCall(tenant, req.body);
         await sessionStore.own(req.voicemlSession, VENDOR_CALL_KEY, req.body.vendorCallKey);
         if (result?.data?.voiceCallId) {
             await sessionStore.own(req.voicemlSession, VOICE_CALL, result.data.voiceCallId);
+            await sessionStore.trackActiveVoiceCall(req.voicemlSession, result.data.voiceCallId, tenant);
         }
         send(res, result, 201);
+    }));
+
+    // Closes the agent's Voice Calls that are still marked active but whose tab
+    // is gone: one this session created that the browser no longer tracks, or
+    // one from a session with no open event stream (a closed or reloaded tab).
+    // The browser calls this once its Device holds the agent's tab lock and is
+    // registered, before it accepts calls, and lists the calls it still has.
+    app.post('/api/scv/voice-calls/close-orphans', authenticate, requireScrt, route(async (req, res) => {
+        const keep = new Set(Array.isArray(req.body?.keep) ? req.body.keep.filter((id) => typeof id === 'string') : []);
+        const startedAt = sessionStore.now();
+        const closed = [];
+        const failed = [];
+        // Right after a restart no stream has reconnected yet, so a live tab
+        // would look gone. Until browsers have had time to reconnect, only this
+        // session's own untracked calls are closed.
+        const streamsSettled = startedAt - appStartedAt >= ORPHAN_STREAM_GRACE_MS;
+        for (const call of await sessionStore.activeVoiceCallsFor(req.voicemlSession)) {
+            const ownSession = call.sessionKey === req.voicemlSession.key;
+            if (keep.has(call.voiceCallId) || call.createdAt > startedAt
+                || (!ownSession && (!streamsSettled || eventHub.hasLiveStream(call.streamKey)))) {
+                continue;
+            }
+            try {
+                await scvClient.updateVoiceCall(tenantFor(call.tenant), call.voiceCallId, {
+                    isActiveCall: false,
+                    endTime: new Date(startedAt).toISOString(),
+                });
+                await sessionStore.releaseActiveVoiceCall(req.voicemlSession, call.voiceCallId);
+                closed.push(call.voiceCallId);
+            } catch (error) {
+                failed.push(call.voiceCallId);
+                console.error(`Could not close orphaned Voice Call ${call.voiceCallId}: ${error.message}`);
+            }
+        }
+        res.json({ closed, failed });
     }));
 
     app.patch('/api/scv/voice-calls/:voiceCallId', authenticate, requireScrt, route(async (req, res) => {
@@ -807,7 +877,11 @@ export function createApp({
         if (unknown.length > 0) {
             throw new HttpError(400, `Voice call fields cannot be updated: ${unknown.join(', ')}`, { code: 'INVALID_PARAMETER' });
         }
-        send(res, await scvClient.updateVoiceCall(tenantFor(supplied), req.params.voiceCallId, update));
+        const result = await scvClient.updateVoiceCall(tenantFor(supplied), req.params.voiceCallId, update);
+        if (update.isActiveCall === false) {
+            await sessionStore.releaseActiveVoiceCall(req.voicemlSession, req.params.voiceCallId);
+        }
+        send(res, result);
     }));
 
     app.post('/api/scv/voice-calls/:vendorCallKey/messages', authenticate, requireScrt, route(async (req, res) => {

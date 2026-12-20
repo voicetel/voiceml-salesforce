@@ -139,6 +139,32 @@ async function verify(page, config) {
         assert(!storage.includes(agent.apiKey) && !storage.includes(agent.agentAccessKey));
         assert(!/signingKeySecret|accessKeySha256|iceServers|voiceml-salesforce\.session\.v1/.test(storage));
         console.log('PASS: login, RTC registration, redirect, standalone readiness and browser storage');
+        if (!staging) {
+            // A duplicated tab carries the same session. It must not register
+            // while the first tab holds the agent's Device, and must take over
+            // once that tab is gone.
+            const stored = await page.evaluate(() => globalThis.sessionStorage.getItem('voiceml-salesforce.session.v2'));
+            const second = await page.context().newPage();
+            second.setDefaultTimeout(10000);
+            second.on('pageerror', error => errors.push(error.message));
+            await isolate(second, origin);
+            // Seed the duplicated session once, on a page that loads no connector.
+            await second.goto(`${origin}/login.html`);
+            await second.evaluate((value) => globalThis.sessionStorage.setItem('voiceml-salesforce.session.v2', value), stored);
+            const blockedTokens = [];
+            second.on('response', res => {
+                if (endpoint('voiceml/token')(res)) blockedTokens.push(res);
+            });
+            await second.goto(`${origin}/`);
+            await second.getByText('VoiceML is active in another tab').waitFor();
+            assert.equal(blockedTokens.length, 0, 'A blocked tab must not mint an RTC token');
+            assert(await second.locator('#dial').isDisabled());
+            await page.close({ runBeforeUnload: false });
+            await second.locator('#dial:enabled').waitFor();
+            assert(blockedTokens.length >= 1, 'The tab that took over must register with a fresh token');
+            page = second;
+            console.log('PASS: one Device per identity across tabs, with takeover when the first tab closes');
+        }
         const [logout] = await Promise.all([page.waitForResponse(endpoint('session/logout')), page.locator('#logout').click()]);
         assert(logout.ok());
         await page.locator('#dial:disabled').waitFor();
@@ -162,7 +188,9 @@ async function main() {
     let browser;
     try {
         browser = await chromium.launch();
-        await verify(await browser.newPage(), config);
+        // One context, so a second tab shares the first's storage and Web Locks.
+        const context = await browser.newContext();
+        await verify(await context.newPage(), config);
     } finally {
         await browser?.close();
         await config.close?.();

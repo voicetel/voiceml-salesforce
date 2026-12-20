@@ -5,7 +5,7 @@
 The integration keeps these planes separate:
 
 1. **Salesforce connector protocol.** `VoiceMLConnector` extends Salesforce’s `VendorConnector`; `VoiceMLTelephonyConnector` extends `TelephonyConnector`. The npm package `@salesforce/scv-connector-base` is used unchanged. It validates the DTO classes and translates Salesforce commands/events to and from the adapter.
-2. **Browser RTC and media.** `VoiceMLRtcSoftphone` in `src/softphone/voiceml-rtc-softphone.js` is a small adapter around the official `@voicetel.com/voiceml-rtc` **0.4.0** `Device`/`Call` API. The SDK owns registration, SIP-over-WSS signalling, WebRTC peer connections and media recovery, DTMF transport, and remote-audio playback. `sip.js` **0.21.2** remains only the SDK’s exact peer dependency. The repository no longer owns a SIP registration/media stack, Call-SID derivation, or a hold implementation.
+2. **Browser RTC and media.** `VoiceMLRtcSoftphone` in `src/softphone/voiceml-rtc-softphone.js` adapts the official `@voicetel.com/voiceml-rtc` **0.4.2** `Device`/`Call` API. The SDK owns registration, SIP-over-WSS signalling, WebRTC peer connections and media recovery, hold negotiation, DTMF transport, and remote-audio playback. `sip.js` **0.21.2** remains the SDK’s exact peer dependency.
 3. **Connector backend and VoiceML resources.** Express is a control/resource backend, not a SIP signalling or WebRTC media proxy. For RTC it provides server-only `VOICEML_AGENTS` authentication/configuration, sealed agent sessions, short-lived RTC JWT minting and refresh, TURN credentials, and authenticated configuration. It also retains the Salesforce SCV/SCRT routes, VoiceML REST recording/message routes, signed callbacks, playback/media grants, and the existing messaging services. Browser RTC signalling and media go directly through the official SDK to VoiceML.
 4. **Salesforce SCRT.** `ScvClient` signs RS256 JWTs with the org’s telephony-integration private key and calls `/telephony/v1`. Voice Calls, recordings, and transcripts are not created by simply mirroring VoiceML REST calls; SCRT is a separate required control plane.
 
@@ -29,7 +29,16 @@ The login does not ask for `signingKeySid`, `signingKeySecret`, or `outgoingAppl
 }
 ```
 
-Every identity requires all five entry fields. Signing keys and access-key hashes must be distinct per identity. The outgoing TwiML application is therefore server-fixed, not chosen by the browser.
+Every identity requires all five entry fields. Signing keys and access-key hashes must be distinct per identity. The outgoing TwiML application is therefore server-fixed, not chosen by the browser. The same JSON can live in a file named by `VOICEML_AGENTS_FILE`, which `npm run agents` creates, validates and rotates (see the README's provisioning section).
+
+Two optional fields fix where the agent's Device registers:
+
+| Field | Meaning |
+| --- | --- |
+| `sipDomain` | SIP registration domain (host name). Without it the SDK uses `<lowercase-account-sid>.vml.voice.tel`, which VoiceML resolves to the account's registration-enabled domain. |
+| `sipServer` | `wss://` edge, no credentials/query/fragment. Required when `sipDomain` is not `<label>.vml.voice.tel`; otherwise the SDK uses `wss://<domain>:8443`. |
+
+They are validated at startup, sealed into the session at sign-in, and returned with each token as `sip: { domain, server }`. The adapter passes them to `new Device(token, { sip })`. The access token is presented to that edge, so the values come only from server configuration, never from the login form, a URL or `postMessage`. A Device stays bound to the edge it registered with: changing either field makes the next token mint fail with `AGENT_CONFIGURATION_CHANGED`, so the agent signs in again. When `SOFTPHONE_WSS_ORIGINS` restricts sockets, every configured agent edge is added to `connect-src`.
 
 For each agent, generate a separate high-entropy raw access key and give it only to that agent:
 
@@ -57,9 +66,13 @@ The response has `Cache-Control: no-store` and this JSON shape:
   "token": "<short-lived RTC JWT>",
   "expiresAt": "<ISO timestamp>",
   "identity": "agent_1",
+  "accountSid": "AC<32-hex-digits>",
+  "sip": { "domain": "tenant.vml.voice.tel", "server": "wss://edge.example.com:8443" },
   "iceServers": []
 }
 ```
+
+`sip` is present only when the agent's entry sets `sipDomain` or `sipServer`.
 
 All `/api` responses use `no-store`. The backend mints the JWT with the session’s identity and the server-fixed outgoing TwiML application. `VOICEML_TOKEN_TTL_SECONDS` defaults to **3600** seconds, must be at least **120** seconds, and may not exceed **86400** seconds (24 hours). The SDK’s `tokenWillExpire` event causes the adapter to request a fresh token and call `Device.updateToken()`. The refresh lead is derived from each token’s actual `expiresAt` (half the remaining lifetime, capped at 60 seconds by default), and transient fetch failures use per-Device exponential backoff capped at 30 seconds; authentication/authorization failures are not retried.
 
@@ -68,6 +81,23 @@ Every token mint rechecks the current `VOICEML_AGENTS` binding against the seale
 Browser storage version 2 (`voiceml-salesforce.session.v2`) keeps only expiring connector session handles and public call configuration: the session and CSRF handles, account/base URL, expiry, event/webhook URLs, identity, and caller ID. It does **not** keep the REST key, raw agent access key, signing material, RTC tokens, or TURN/ICE credentials. RTC tokens and TURN credentials are fetched from the authenticated backend when needed; REST/agent access keys are cleared after login, and RTC signing material remains server-side. Loading the connector removes legacy v1 credential storage; v1 is not read or migrated.
 
 Replacement logins are rejected while any connector session, pending start, Device or active call exists, so a new server session cannot take over Voice Call ownership or strand the old callback stream. The standalone UI provides **Sign out** for an intentional switch. First-login commit is transactional across the candidate Device, shared API session, browser storage and SSE stream, with rollback on failure. Standalone login registers before redirecting; iframe login waits for a request-ID-matched acknowledgement, and duplicate pending messages receive explicit failures. Candidates must be registered before commit, and registration-time expiry refreshes through the same candidate token provider; refresh failure, including a queued asynchronous `updateToken()` error, aborts the candidate. Incoming calls are rejected until the outer transaction activates the Device after the Salesforce agent state is initialized. iframe acknowledgement waits are bounded to 60 seconds with listener/timer cleanup and late-result suppression. Logout is a shared promise: Device stop and server revocation start without awaiting either, local API/storage/agent cleanup happens immediately, and their combined wait is bounded to 10 seconds before init/login require a fresh session. Permanent Device authentication errors cancel and latch pending token retry backoff so later expiry notices cannot retry them. Stale init results are computed from current session/readiness, so logout cannot leave `showLogin: false`. RTC start/stop operations carry generations: late token or registration continuations become no-ops, a newer start supersedes an older pending one, and stop invalidates pending work before destroying the Device. Terminal Call settlement is deferred one microtask because SDK local media failures emit `disconnect` before `error`, preserving the actual failure for accept callers and Salesforce.
+
+## Account binding of incoming calls
+
+VoiceML names the account of every leg it offers a client in `X-Twilio-AccountSid`, which the SDK exposes as `Call.parameters.AccountSid`. The token response tells the adapter which account its Device belongs to. An incoming call whose `AccountSid` names a different account (compared case-insensitively) is rejected with SIP `603` before it reaches Salesforce, and the adapter emits an `error` with code `ACCOUNT_MISMATCH`. A matching `AccountSid` is passed on with the `incoming` event and sent with the inbound Voice Call creation; the backend refuses (`403 ACCOUNT_MISMATCH`) any claimed `accountSid` that is not the session's own. A leg with no `AccountSid` is accepted as before. `AccountSid` identifies the account a leg belongs to; it says nothing about who the caller is (`From`).
+
+## Tab ownership and orphaned Voice Calls
+
+**One Device per identity per browser.** Before minting a token, `start()` takes the Web Lock `voiceml-salesforce.device.<identity>` and keeps it while the Device lives; `stop()`, logout and SDK `destroyed` release it. The lock belongs to the adapter, not to one `start()`: a start superseded in the same tab hands it to its successor, and only the newest start releases it when it fails. A tab that cannot take the lock does not register. It throws `DEVICE_ACTIVE_ELSEWHERE`, emits `blocked`, and shows that the agent is active elsewhere. If it holds a saved session (for example a duplicated tab), `VoiceMLSdk.init()` waits on the lock and, once it frees, registers and reports a successful login. A fresh sign-in in a blocked tab fails and rolls back instead. Logout and a newer init cancel the wait. Web Locks are per storage partition: Salesforce console tabs of one org share it, but a standalone connector tab, another profile or another machine do not. Browsers without the API run without the guard.
+
+**Reloads.** The SDK cannot carry WebRTC media across a page load, so a reload or close ends the agent's leg. The Device is created with `closeProtection: true`, so the browser asks for confirmation while a call is in progress.
+
+**Orphaned Voice Calls.** A tab that dies mid-call cannot mark its Salesforce Voice Call inactive. The backend therefore records every Voice Call it creates in `active_voice_calls`, keyed by agent (account + identity) rather than session, with the tenant it was created in. A `PATCH` with `isActiveCall: false` removes it, and rows expire after a day. Once a tab's Device holds the lock and is registered, and **before** it accepts calls, `VoiceMLSdk` calls `POST /api/scv/voice-calls/close-orphans`, listing the Voice Calls it still tracks in `keep`. The backend closes (`isActiveCall: false`, `endTime`) each of the agent's remaining rows that:
+
+- was created by this same session but is not in `keep` (the reloaded tab's own call), or
+- was created by another session that has **no open event stream**, meaning that tab is gone (closed, reloaded, logged out or expired).
+
+A call created after the request started is never closed. Within the first minute after a connector start, before open tabs have had time to reconnect their streams, only this session's own untracked calls are closed. A Voice Call that fails to close is kept for the next attempt. The browser waits at most 5 seconds for the cleanup before activating, and a failure is only logged. The customer's leg is not touched; it ends when the platform loses the agent's media.
 
 ## Identifier model
 
@@ -113,7 +143,7 @@ The base SDK publishes command-originated `CALL_CONNECTED`/`HANGUP`; the adapter
 ## Call controls, media, ICE, and CSP
 
 - **Mute:** the adapter delegates to `Call.mute()` and updates the Salesforce call DTO.
-- **Hold/resume:** SDK 0.4.0 does not expose hold/resume. The connector advertises `holdEnabled: false`; `hold()` and `resume()` reject with the typed `CAN_NOT_TOGGLE_HOLD` and `CAN_NOT_RESUME_CALL` errors. These controls are intentionally disabled, not a working SDP re-INVITE feature.
+- **Hold/resume:** Connected calls advertise `holdEnabled: true`. The adapter awaits `Call.hold(true)` or `Call.hold(false)` and checks `Call.isOnHold()` before updating `callInfo.isOnHold` and returning Salesforce’s `HoldToggleResult`. Failed or overlapping changes preserve the last confirmed state. Hangup clears hold and invalidates pending results.
 - **DTMF:** only `0-9`, `*`, `#`, and lowercase `w` (a pause) are accepted. `A-D` are not accepted. The SDK’s `sendDigits()` returns `void`; invalid input is rejected by the adapter, while delivery/transport failures arrive on the Call `error` event rather than as a delivery promise result.
 - **Microphone and audio:** microphone selection is remembered by the adapter and applied per call through `rtcConstraints` on connect/accept. It does not call the SDK’s immediate input-selection API during hidden Salesforce iframe initialization, avoiding an early microphone prompt. The SDK owns remote audio and media recovery; speaker selection uses the SDK audio helpers.
 - **Codecs:** the adapter preserves Opus-first ordering with `codecPreferences: ['opus', 'pcmu']`. The answering side still negotiates the final codec.
@@ -169,11 +199,13 @@ Everything the connector must remember across a restart is kept in one SQLite fi
 | Message threads, and receipts that arrived before their message | The session ends |
 | Opt-out state per account | One day; VoiceML enforces it on every send regardless |
 | Upload records | `MEDIA_RETENTION_SECONDS`, as long as the files |
+| Each agent's Salesforce Voice Calls still marked active (`active_voice_calls`, by account + identity, across sessions) | Closed, or one day. Holds Voice Call IDs and the non-secret SCRT tenant, so it is not sealed |
 
 - Every stored value is sealed with AES-256-GCM under `STATE_ENCRYPTION_KEY`. The file holds the tenant REST API key, RTC signing secret, `accessKeySha256`, server-fixed signing/application configuration, transcript text and message bodies of every signed-in agent, and none of it is readable without the key. Tokens are looked up by their hash. This server-side sealed state is distinct from the minimal v2 browser session storage described above; public session returns exclude the REST key, signing secret and access-key hash.
 - A committed write is on disk before it is reported (write-ahead logging with `synchronous FULL`), so a restart, a crash included, loses nothing that was acknowledged.
 - Expiry is a timestamp on each row. Reads ignore expired rows; the maintenance sweep (`MAINTENANCE_INTERVAL_MS`) deletes them, so nothing depends on when it runs.
 - One connector process opens the file at a time. The connector is a single-replica service: a second replica would need a networked database and a way to reach the replica holding an agent's stream. The SQL is written to move if a deployment ever needs that: text and integer columns, explicit keys, JSON kept in a text column.
+- Schema changes are applied once, in order, at startup. Schema 2 adds `active_voice_calls`. A connector older than the file's schema refuses to open it, so to roll back after upgrading, restore the state file from before the upgrade (agents sign in again).
 - `STATE_ENCRYPTION_KEY` cannot be changed in place. With a different key the connector refuses to start and says so. To change it, move the state file aside: every agent then signs in again, and what was stored is gone.
 - Node 22.13 or newer is required. Node 22 prints a one-time notice that `node:sqlite` is experimental.
 

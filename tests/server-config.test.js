@@ -1,5 +1,8 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../server/config.js';
+import { agentSipOrigin, loadConfig } from '../server/config.js';
 
 function env(overrides = {}) {
     return loadConfig(overrides);
@@ -87,6 +90,39 @@ describe('server configuration', () => {
         expect(() => env({ VOICEML_AGENTS: JSON.stringify({ agent1: first, agent2: agent({ signingKeySid: `SK${'2'.repeat(32)}` }) }) })).toThrow('distinct access key per agent');
         expect(() => env({ VOICEML_AGENTS: JSON.stringify({ agent1: agent({ signingKeySecret: '' }) }) })).toThrow('signingKeySecret');
         expect(() => env({ VOICEML_AGENTS: JSON.stringify({ agent1: agent({ accessKeySha256: 'not-a-hash' }) }) })).toThrow('accessKeySha256');
+    });
+
+    it('accepts an optional trusted SIP domain and edge per agent', () => {
+        const managed = env({ VOICEML_AGENTS: JSON.stringify({ agent1: agent({ sipDomain: 'Tenant.vml.voice.tel' }) }) }).voicemlAgents.get('agent1');
+        expect(managed).toMatchObject({ sipDomain: 'tenant.vml.voice.tel' });
+        expect(managed).not.toHaveProperty('sipServer');
+        expect(agentSipOrigin(managed)).toBe('wss://tenant.vml.voice.tel:8443');
+
+        const custom = env({ VOICEML_AGENTS: JSON.stringify({ agent1: agent({ sipDomain: 'sip.example.com', sipServer: 'wss://edge.example.com:8443/' }) }) }).voicemlAgents.get('agent1');
+        expect(custom).toMatchObject({ sipDomain: 'sip.example.com', sipServer: 'wss://edge.example.com:8443' });
+        expect(agentSipOrigin(custom)).toBe('wss://edge.example.com:8443');
+        expect(agentSipOrigin(agent())).toBeNull();
+
+        const reject = (fields) => () => env({ VOICEML_AGENTS: JSON.stringify({ agent1: agent(fields) }) });
+        expect(reject({ sipDomain: 'sip.example.com' })).toThrow('needs sipServer');
+        expect(reject({ sipDomain: 'a.b.vml.voice.tel' })).toThrow('needs sipServer');
+        expect(reject({ sipDomain: 'not a host' })).toThrow('sipDomain');
+        expect(reject({ sipServer: 'https://edge.example.com' })).toThrow('sipServer');
+        expect(reject({ sipServer: 'wss://user:pass@edge.example.com' })).toThrow('sipServer');
+        expect(reject({ sipServer: 'wss://edge.example.com/?token=x' })).toThrow('sipServer');
+    });
+
+    it('reads VOICEML_AGENTS from VOICEML_AGENTS_FILE, but not from both places', async () => {
+        const directory = await mkdtemp(path.join(tmpdir(), 'voiceml-agents-'));
+        try {
+            const file = path.join(directory, 'agents.json');
+            await writeFile(file, JSON.stringify({ agent1: agent() }));
+            expect(env({ VOICEML_AGENTS_FILE: file }).voicemlAgents.get('agent1')).toEqual(agent());
+            expect(() => env({ VOICEML_AGENTS_FILE: file, VOICEML_AGENTS: '{}' })).toThrow('not both');
+            expect(() => env({ VOICEML_AGENTS_FILE: path.join(directory, 'missing.json') })).toThrow('VOICEML_AGENTS_FILE could not be read');
+        } finally {
+            await rm(directory, { recursive: true, force: true });
+        }
     });
 
     it('validates the ICE servers offered to browsers', () => {

@@ -21,11 +21,50 @@ describe('VoiceML SDK call controls', () => {
         expect(call.callInfo.isMuted).toBe(false);
     });
 
-    it('does not emulate hold, which the official RTC SDK does not expose', async () => {
+    it('refuses hold and resume while ringing', async () => {
         const { sdk } = context;
         const call = sdk.getActiveCalls().activeCalls[0];
         await expect(sdk.hold(call)).rejects.toMatchObject({ type: 'CAN_NOT_TOGGLE_HOLD' });
         await expect(sdk.resume(call)).rejects.toMatchObject({ type: 'CAN_NOT_RESUME_CALL' });
+        expect(call.callInfo.holdEnabled).toBe(false);
+        expect(context.softphone.hold).not.toHaveBeenCalled();
+    });
+
+    it('returns confirmed Salesforce hold results and preserves mute across resume', async () => {
+        const { sdk, softphone } = context;
+        const call = sdk.getActiveCalls().activeCalls[0];
+        await sdk.handleConnected({ sessionId: 'rtc-outbound-1' });
+        expect(call.callInfo.holdEnabled).toBe(true);
+        await sdk.mute(call);
+        const result = await sdk.hold(call);
+        expect(result.isCustomerOnHold).toBe(true);
+        expect(result.calls[0]).toBe(call);
+        expect(call.callInfo.isOnHold).toBe(true);
+        softphone.hold.mockRejectedValueOnce(new Error('refused'));
+        await expect(sdk.resume(call)).rejects.toMatchObject({ type: 'CAN_NOT_RESUME_CALL' });
+        expect(call.callInfo.isOnHold).toBe(true);
+        expect((await sdk.resume(call)).isCustomerOnHold).toBe(false);
+        expect(call.callInfo.isOnHold).toBe(false);
+        expect(call.callInfo.isMuted).toBe(true);
+        expect(softphone.hold).toHaveBeenCalledWith('rtc-outbound-1', true);
+        expect(softphone.hold).toHaveBeenLastCalledWith('rtc-outbound-1', false);
+    });
+
+    it('rejects unconfirmed or overlapping changes and ignores a late result after hangup', async () => {
+        const { sdk, softphone } = context;
+        const call = sdk.getActiveCalls().activeCalls[0];
+        await sdk.handleConnected({ sessionId: 'rtc-outbound-1' });
+        softphone.hold.mockResolvedValueOnce(false);
+        await expect(sdk.hold(call)).rejects.toMatchObject({ type: 'CAN_NOT_TOGGLE_HOLD' });
+        const pending = Promise.withResolvers();
+        softphone.hold.mockReturnValueOnce(pending.promise);
+        const hold = sdk.hold(call);
+        await expect(sdk.resume(call)).rejects.toMatchObject({ type: 'CAN_NOT_RESUME_CALL' });
+        expect(call.callInfo.isOnHold).toBe(false);
+        await sdk.endCall(call);
+        pending.resolve(true);
+        await expect(hold).rejects.toMatchObject({ type: 'CAN_NOT_TOGGLE_HOLD' });
+        expect(call.callInfo.isOnHold).toBe(false);
         expect(call.callInfo.holdEnabled).toBe(false);
     });
 

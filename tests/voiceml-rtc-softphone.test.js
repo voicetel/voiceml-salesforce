@@ -1,6 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VoiceMLRtcSoftphone } from '../src/softphone/voiceml-rtc-softphone.js';
+import { DEVICE_ACTIVE_ELSEWHERE, TabLock } from '../src/softphone/tab-lock.js';
 import { CALL_SID, CALLER_ID, CUSTOMER_NUMBER } from './helpers.js';
+
+const realLocks = globalThis.navigator?.locks;
+afterEach(() => vi.unstubAllGlobals());
 
 class FakeEmitter {
     #listeners = new Map();
@@ -36,6 +40,8 @@ class FakeCall extends FakeEmitter {
             this.emit('disconnect', this);
         });
         this.mute = vi.fn();
+        this.hold = vi.fn(async held => { this.held = held; });
+        this.isOnHold = () => this.held;
         this.sendDigits = vi.fn();
     }
 
@@ -133,6 +139,10 @@ describe('official VoiceML RTC softphone adapter', () => {
     let id;
 
     beforeEach(() => {
+        // Node implements Web Locks; these tests construct many adapters for
+        // one identity without stopping each, so the tab guard is disabled
+        // here and covered separately below with the real implementation.
+        vi.stubGlobal('navigator', { locks: undefined });
         FakeDevice.instances = [];
         id = 0;
         tokenProvider = vi.fn()
@@ -351,6 +361,8 @@ describe('official VoiceML RTC softphone adapter', () => {
             .mockReturnValueOnce(first.promise)
             .mockReturnValueOnce(second.promise);
         const firstStart = softphone.start();
+        // Supersede while the first token is in flight.
+        await vi.waitFor(() => expect(tokenProvider).toHaveBeenCalledOnce());
         const secondStart = softphone.start();
         second.resolve({ token: 'token-2', identity: 'agent1' });
         await expect(secondStart).resolves.toBe(true);
@@ -452,11 +464,13 @@ describe('official VoiceML RTC softphone adapter', () => {
         await softphone.mute(result.sessionId, true);
         await softphone.sendDigits(result.sessionId, '42#w');
         expect(call.mute).toHaveBeenCalledWith(true);
+        await expect(softphone.hold(result.sessionId, true)).resolves.toBe(true);
+        await expect(softphone.hold(result.sessionId, false)).resolves.toBe(false);
+        expect(call.hold.mock.calls).toEqual([[true], [false]]);
         expect(call.sendDigits).toHaveBeenCalledWith('42#w');
         await softphone.end(result.sessionId);
         expect(call.disconnect).toHaveBeenCalledOnce();
         expect(ended).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'rtc-1', reason: 'ended' }));
-        expect(softphone.hold).toBeUndefined();
     });
 
     it('marks an unanswered outbound failure as failed and preserves the SDK error', async () => {
@@ -485,6 +499,7 @@ describe('official VoiceML RTC softphone adapter', () => {
         softphone.device.incoming(call);
         expect(incoming).toHaveBeenCalledWith({
             sessionId: 'rtc-1',
+            accountSid: null,
             from: CUSTOMER_NUMBER,
             to: 'client:agent1',
             providerCallId: CALL_SID,
@@ -721,5 +736,116 @@ describe('official VoiceML RTC softphone adapter', () => {
         expect(softphone.ready).toBe(false);
         expect(softphone.device).toBeNull();
         expect(softphone.sessions.size).toBe(0);
+    });
+
+    it('passes the server-fixed SIP domain and edge to the Device and arms close protection', async () => {
+        tokenProvider.mockReset().mockResolvedValue({
+            token: 'token-1',
+            identity: 'agent1',
+            accountSid: 'AC11111111111111111111111111111111',
+            sip: { domain: 'tenant.example.com', server: 'wss://edge.example.com:8443' },
+            iceServers: initialIce,
+        });
+        await softphone.start();
+        expect(softphone.device.options).toMatchObject({
+            closeProtection: true,
+            sip: { iceServers: initialIce, domain: 'tenant.example.com', server: 'wss://edge.example.com:8443' },
+        });
+        expect(softphone.accountSid).toBe('AC11111111111111111111111111111111');
+    });
+
+    it('ignores a SIP server that is not wss:// and leaves the domain to the SDK when none is fixed', async () => {
+        tokenProvider.mockReset().mockResolvedValue({ token: 'token-1', identity: 'agent1', sip: { server: 'ws://edge.example.com' } });
+        await softphone.start();
+        expect(softphone.device.options.sip).toBeUndefined();
+    });
+
+    it('refuses an incoming call for another VoiceML account and passes its own account on', async () => {
+        tokenProvider.mockReset().mockResolvedValue({ token: 'token-1', identity: 'agent1', accountSid: 'AC11111111111111111111111111111111' });
+        await softphone.start();
+        const incoming = vi.fn();
+        const errors = vi.fn();
+        softphone.on('incoming', incoming);
+        softphone.on('error', errors);
+
+        const foreign = new FakeCall({ status: 'pending', parameters: { From: CUSTOMER_NUMBER, CallSid: CALL_SID, AccountSid: 'AC22222222222222222222222222222222' } });
+        softphone.device.incoming(foreign);
+        expect(foreign.reject).toHaveBeenCalledWith({ statusCode: 603 });
+        expect(incoming).not.toHaveBeenCalled();
+        expect(errors.mock.calls[0][0].error.code).toBe('ACCOUNT_MISMATCH');
+        expect(softphone.sessions.size).toBe(0);
+
+        const own = new FakeCall({ status: 'pending', parameters: { From: CUSTOMER_NUMBER, CallSid: CALL_SID, AccountSid: 'ac11111111111111111111111111111111' } });
+        softphone.device.incoming(own);
+        expect(own.reject).not.toHaveBeenCalled();
+        expect(incoming.mock.calls[0][0].accountSid).toBe('ac11111111111111111111111111111111');
+    });
+
+    describe('one Device per identity across tabs', () => {
+        // Node implements the Web Locks API; each test uses its own identity.
+        const locks = realLocks;
+        let identity;
+        const make = () => new VoiceMLRtcSoftphone({
+            configuration: { identity },
+            tokenProvider: vi.fn(async () => ({ token: 'token', identity })),
+            deviceClass: FakeDevice,
+            crypto: { randomUUID: () => `rtc-${++id}` },
+            tabLock: new TabLock({ locks }),
+        });
+
+        beforeEach(() => {
+            identity = `agent_lock_${Math.random().toString(36).slice(2)}`;
+        });
+
+        it.skipIf(!locks)('blocks a second tab without minting a token, then lets it take over', async () => {
+            const first = make();
+            const second = make();
+            await first.start();
+            const blocked = vi.fn();
+            second.on('blocked', blocked);
+            await expect(second.start()).rejects.toMatchObject({ code: DEVICE_ACTIVE_ELSEWHERE });
+            expect(second.tokenProvider).not.toHaveBeenCalled();
+            expect(second.blockedElsewhere).toBe(true);
+            expect(blocked).toHaveBeenCalledWith({ identity });
+
+            let free = false;
+            const waiting = second.waitForDeviceAvailable(identity).then(() => { free = true; });
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(free).toBe(false);
+            await first.stop();
+            await waiting;
+            await expect(second.start()).resolves.toBe(true);
+            expect(second.blockedElsewhere).toBe(false);
+            await second.stop();
+        });
+
+        it.skipIf(!locks)('keeps the lock across a superseded start in the same tab and frees it on a failed start', async () => {
+            const tab = make();
+            const token = deferred();
+            tab.tokenProvider.mockReturnValueOnce(token.promise);
+            const superseded = tab.start();
+            await vi.waitFor(() => expect(tab.tokenProvider).toHaveBeenCalledOnce());
+            const latest = tab.start();
+            token.resolve({ token: 'stale', identity });
+            await expect(superseded).resolves.toBe(false);
+            await expect(latest).resolves.toBe(true);
+            await tab.stop();
+
+            const failing = make();
+            failing.tokenProvider.mockRejectedValueOnce(new Error('connector down'));
+            await expect(failing.start()).rejects.toThrow('connector down');
+            const other = make();
+            await expect(other.start()).resolves.toBe(true);
+            await other.stop();
+        });
+
+        it.skipIf(!locks)('releases the lock when the SDK destroys the Device', async () => {
+            const first = make();
+            await first.start();
+            first.device.destroy();
+            const second = make();
+            await expect(second.start()).resolves.toBe(true);
+            await second.stop();
+        });
     });
 });

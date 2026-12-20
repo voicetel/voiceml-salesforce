@@ -1,6 +1,7 @@
 import { Device, ErrorCode } from '@voicetel.com/voiceml-rtc';
 import { EventEmitter } from '../events.js';
 import { CONNECTOR_VERSION } from '../version.js';
+import { deviceActiveElsewhereError, lockNameFor, TabLock } from './tab-lock.js';
 
 const PERMANENT_TOKEN_ERROR_CODES = new Set([
     ErrorCode.AccessTokenInvalidVoice,
@@ -49,6 +50,20 @@ function canRetryTokenError(error) {
     return !(Number.isInteger(error?.status) && error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status));
 }
 
+// The SIP registration target the backend fixed for this agent, if any. The
+// SDK otherwise derives <account>.vml.voice.tel and its edge from the token.
+function sipOptions(credential, iceServers) {
+    const sip = {};
+    if (iceServers?.length) sip.iceServers = iceServers;
+    if (typeof credential?.sip?.domain === 'string' && credential.sip.domain) sip.domain = credential.sip.domain;
+    if (typeof credential?.sip?.server === 'string' && /^wss:\/\//i.test(credential.sip.server)) sip.server = credential.sip.server;
+    return Object.keys(sip).length > 0 ? { sip } : {};
+}
+
+function sameAccount(left, right) {
+    return typeof left === 'string' && typeof right === 'string' && left.toLowerCase() === right.toLowerCase();
+}
+
 function temporaryListener(device, event, listener) {
     const result = device.on(event, listener);
     return () => {
@@ -75,6 +90,9 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
     #tokenRetries = new WeakMap();
     #deviceTokenProviders = new WeakMap();
     #tokenFailures = new WeakMap();
+    #lock = null;
+    #lockPending = null;
+    #accountSid = null;
 
     constructor({
         configuration = null,
@@ -87,6 +105,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         now = () => Date.now(),
         setTimer = (callback, milliseconds) => setTimeout(callback, milliseconds),
         clearTimer = (timer) => clearTimeout(timer),
+        tabLock = new TabLock(),
     } = {}) {
         super();
         if (typeof tokenProvider !== 'function') {
@@ -102,6 +121,9 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         this.now = now;
         this.setTimer = setTimer;
         this.clearTimer = clearTimer;
+        this.tabLock = tabLock;
+        // True while another tab of this browser holds the agent's Device.
+        this.blockedElsewhere = false;
         this.sessions = new Map();
         this.ready = false;
         this.microphoneDeviceId = configuration?.microphoneDeviceId || '';
@@ -140,6 +162,51 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
 
     get iceServers() {
         return this.#iceServers;
+    }
+
+    // The account the committed Device's token was minted for.
+    get accountSid() {
+        return this.#accountSid;
+    }
+
+    // Resolves when no other tab holds this identity's Device any more.
+    waitForDeviceAvailable(identity, options) {
+        return this.tabLock.waitUntilFree(lockNameFor(identity), options);
+    }
+
+    // The tab lock belongs to the adapter, not to one start(): a start that a
+    // newer one supersedes for the same identity hands the lock on instead of
+    // releasing it under the newer start's feet.
+    #holdLock(name) {
+        if (this.#lock?.name === name) {
+            return Promise.resolve(true);
+        }
+        if (this.#lockPending?.name === name) {
+            return this.#lockPending.promise;
+        }
+        this.#releaseLock();
+        const promise = this.tabLock.acquire(name).then((release) => {
+            if (this.#lockPending?.promise !== promise) {
+                // Released or replaced while it was being acquired.
+                release?.();
+                return false;
+            }
+            this.#lockPending = null;
+            if (!release) {
+                return false;
+            }
+            this.#lock = { name, release };
+            return true;
+        });
+        this.#lockPending = { name, promise };
+        return promise;
+    }
+
+    #releaseLock() {
+        const lock = this.#lock;
+        this.#lock = null;
+        this.#lockPending = null;
+        lock?.release();
     }
 
     async start(configuration = this.configuration, { tokenProvider = this.tokenProvider, deferActivation = false } = {}) {
@@ -181,7 +248,20 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             pending.destroy();
         }
 
+        let committed = false;
         try {
+            // Taken before a token is minted: a tab that cannot hold the
+            // Device must not register a second one for the same identity.
+            const held = await this.#holdLock(lockNameFor(configuration.identity));
+            if (generation !== this.#generation) {
+                return false;
+            }
+            if (!held) {
+                this.blockedElsewhere = true;
+                this.emit('blocked', { identity: configuration.identity });
+                throw deviceActiveElsewhereError(configuration.identity);
+            }
+            this.blockedElsewhere = false;
             let iceServers = configuration.iceServers?.length ? configuration.iceServers : this.#iceServers;
             const credential = await tokenProvider();
             if (generation !== this.#generation) {
@@ -199,7 +279,10 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 codecPreferences: ['opus', 'pcmu'],
                 logLevel: 'warn',
                 tokenRefreshMs: refreshLead(credential, this.tokenRefreshMs, this.now()),
-                ...(iceServers?.length ? { sip: { iceServers } } : {}),
+                // Warn before a reload or close drops a call in progress: the
+                // SDK cannot carry browser media across a page load.
+                closeProtection: true,
+                ...sipOptions(credential, iceServers),
             });
             if (generation !== this.#generation) {
                 device.destroy();
@@ -270,6 +353,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
 
             this.#committedDevice = device;
             this.#identity = configuration.identity;
+            this.#accountSid = typeof credential.accountSid === 'string' ? credential.accountSid : null;
             this.configuration = {
                 ...configuration,
                 ...(iceServers?.length ? { iceServers } : {}),
@@ -304,9 +388,15 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 }
                 throw new Error('VoiceML Device lost registration during sign-in');
             }
+            committed = true;
             return true;
         } finally {
             this.#pendingStarts.delete(generation);
+            // Only the newest start gives the lock back when it fails; a
+            // superseded one leaves it to its successor (stop() releases it).
+            if (!committed && generation === this.#generation) {
+                this.#releaseLock();
+            }
         }
     }
 
@@ -340,10 +430,20 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 call.reject({ statusCode: 503 });
                 return;
             }
-            const record = this.#trackCall(call, 'inbound');
             const parameters = call.parameters || {};
+            // VoiceML names the account of every leg it offers a client. A leg
+            // for another account is refused before it reaches Salesforce.
+            if (parameters.AccountSid && this.#accountSid && !sameAccount(parameters.AccountSid, this.#accountSid)) {
+                call.reject({ statusCode: 603 });
+                const error = new Error('Refused an incoming call for a different VoiceML account');
+                error.code = 'ACCOUNT_MISMATCH';
+                this.emit('error', { error });
+                return;
+            }
+            const record = this.#trackCall(call, 'inbound');
             this.emit('incoming', {
                 sessionId: record.sessionId,
+                accountSid: parameters.AccountSid || null,
                 from: parameters.From || 'Unknown caller',
                 to: parameters.To || this.#identity,
                 providerCallId: record.providerCallId,
@@ -366,6 +466,8 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 this.#activeDevice = null;
             }
             this.#identity = null;
+            this.#accountSid = null;
+            this.#releaseLock();
             this.#clearTokenRetry(device);
             this.#tokenRefreshes.delete(device);
             this.#deviceTokenProviders.delete(device);
@@ -501,6 +603,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         this.#committedDevice = null;
         this.#activeDevice = null;
         this.#identity = null;
+        this.#accountSid = null;
         if (device) {
             this.#clearTokenRetry(device);
             this.#tokenRefreshes.delete(device);
@@ -513,6 +616,9 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             this.#settleAccept(record, new Error('VoiceML softphone stopped'));
         }
         this.sessions.clear();
+        // Released after destroy(), so the next tab registers only once this
+        // Device has let go of the identity.
+        this.#releaseLock();
     }
 
     // The SDK cannot replace sip.iceServers after construction. Its documented
@@ -724,6 +830,12 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
 
     async mute(sessionId, muted) {
         this.#session(sessionId).call.mute(muted);
+    }
+
+    async hold(sessionId, onHold) {
+        const { call } = this.#session(sessionId);
+        await call.hold(onHold);
+        return call.isOnHold();
     }
 
     async sendDigits(sessionId, digits) {

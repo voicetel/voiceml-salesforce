@@ -154,6 +154,20 @@ const MIGRATIONS = [`
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
     );
+`, `
+    -- Salesforce Voice Calls still marked active, by the agent (a hash of the
+    -- account and identity) rather than the session: a tab closed mid-call
+    -- loses its tab-scoped session, and the agent's next registered tab must
+    -- still be able to close what it left open. The tenant is not secret.
+    CREATE TABLE active_voice_calls (
+        voice_call_id TEXT PRIMARY KEY,
+        agent_key     TEXT NOT NULL,
+        session_key   TEXT NOT NULL,
+        tenant        TEXT NOT NULL,
+        created_at    INTEGER NOT NULL,
+        expires_at    INTEGER NOT NULL
+    );
+    CREATE INDEX active_voice_calls_agent ON active_voice_calls (agent_key);
 `];
 
 // A sealed value is a version, a fresh 96-bit IV, and AES-256-GCM over JSON.
@@ -354,6 +368,7 @@ export class StateDatabase {
             counts.jobs = (await this.run('DELETE FROM jobs WHERE expires_at <= ?', now)).changes;
             counts.optOuts = (await this.run('DELETE FROM opt_outs WHERE expires_at <= ?', now)).changes;
             counts.uploads = (await this.run('DELETE FROM uploads WHERE expires_at <= ?', now)).changes;
+            counts.activeVoiceCalls = (await this.run('DELETE FROM active_voice_calls WHERE expires_at <= ?', now)).changes;
         });
         return counts;
     }
