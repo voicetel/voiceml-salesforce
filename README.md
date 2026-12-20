@@ -13,6 +13,16 @@ This repository connects Salesforce Omni-Channel and Service Cloud Messaging to 
 
 > **Status:** initial vertical slice. The connector, backend, official RTC adapter, tests, production build, and Salesforce metadata are in place. **Live Salesforce-org, VoiceML/TwiML, PSTN, recording/callback, and network verification is still required before a production rollout.** See [Current limitations](#current-limitations) and [Verification](#verification).
 
+## Start here
+
+**[Set up VoiceML for Salesforce: from a fresh clone to your first test call](docs/salesforce-setup.md)**
+
+Choose a sandbox or scratch org, provision one test agent, configure HTTPS, import the Contact Center and verify calls in both directions. Each stage includes a checkpoint.
+
+- [Try it locally without credentials](docs/salesforce-setup.md#1-run-the-local-checks)
+- [Add an agent](docs/salesforce-setup.md#4-add-the-first-agent) · [Sign-in card for agents](docs/salesforce-setup.md#agent-sign-in-card)
+- [Troubleshoot setup](docs/salesforce-setup.md#troubleshooting) · [Verify a deployment](docs/verification.md#live-checklist)
+
 ## 📚 Table of Contents
 
 - [🏗️ How it works](#how-it-works)
@@ -229,7 +239,7 @@ Read these before deploying:
 - VoiceML account SID and tenant REST API key. The REST key is entered at login, validated/used by the backend, cleared from the form, and not persisted in browser storage.
 - Required server-side `VOICEML_AGENTS` JSON, keyed by identity. Every entry contains `accountSid` (`AC…`), `signingKeySid` (`SK…`), `signingKeySecret`, `outgoingApplicationSid` (`AP…`), and `accessKeySha256` (64 hex), plus optional `sipDomain`/`sipServer`. Signing keys and access-key hashes must be distinct per identity. Set it inline or point `VOICEML_AGENTS_FILE` at a file written by `npm run agents`.
 - A SIP domain with registration enabled for each agent identity. By default the SDK registers at `<account-sid>.vml.voice.tel`, which VoiceML resolves to the account's registration-enabled domain. To use a specific domain or edge, set `sipDomain` (and `sipServer`, a `wss://` URL, for any domain outside `<label>.vml.voice.tel`) on the agent's entry. These come only from server configuration because the access token is presented to that edge.
-- A separate high-entropy random `agentAccessKey` for each agent, generated with `openssl rand -hex 32`. Give the raw key only to that agent; store only its SHA-256 hash in `VOICEML_AGENTS` (`printf '%s' '<random-key>' | sha256sum`). The server hashes the supplied key and timing-safe compares it, and also requires the account/identity/server-side key/application binding to match. Unique SK keys alone are not the impersonation boundary.
+- A separate random `agentAccessKey` for each agent. The agent CLI generates the key and stores its SHA-256 hash. At login the server verifies the key against the identity and account binding.
 - A server-fixed outgoing TwiML application that deliberately handles case-sensitive `To`, `From`, and `VendorCallKey`; `From` must be explicitly applied if it is the intended caller ID. The login does not ask for the signing-key SID, signing-key secret, or outgoing application SID. The signing secret is never sent to the browser; the server-fixed SID and application appear inside the signed JWT where the SDK requires them.
 - `VOICEML_TOKEN_TTL_SECONDS` (default `3600`, minimum `120`, maximum `86400`) and HTTPS VoiceML base URLs allowed by `VOICEML_ALLOWED_BASE_URLS`.
 - Real E.164 numbers for testing. Use the platform’s dedicated test inventory; never invent 555-style destinations or use customer numbers.
@@ -248,76 +258,19 @@ Read these before deploying:
 ### 1. Install and verify the project
 
 ```bash
-npm install
-cp .env.example .env
+npm ci
 npm run check
 ```
 
 `npm run check` runs ESLint, the full test suite, and the production Vite build.
 
-### 2. Generate development secrets
+### 2. Configure local development
 
-```bash
-# Private key and self-signed public certificate for Salesforce SCRT.
-mkdir -p .secrets
-openssl genrsa -out .secrets/scv-private-key.pem 2048
-openssl req -new -x509 \
-  -key .secrets/scv-private-key.pem \
-  -out .secrets/scv-public-certificate.pem \
-  -days 365 \
-  -subj "/CN=VoiceML SCV Development"
+To run the browser simulation without credentials, follow [the local checks](docs/salesforce-setup.md#1-run-the-local-checks). To sign in to a real test account, [prepare VoiceML](docs/salesforce-setup.md#3-prepare-voiceml), [add an agent](docs/salesforce-setup.md#4-add-the-first-agent) and [create `.env` with independent secrets](docs/salesforce-setup.md#5-configure-the-connector-host).
 
-# Independent secret for recording playback grants.
-openssl rand -base64 48
+For standalone Vite development only, use `PUBLIC_BASE_URL=http://127.0.0.1:8080` so the browser receives event URLs through the Vite proxy. Leave the Salesforce org and private key settings empty if skipping SCRT. VoiceML cannot deliver public callbacks to loopback. For Salesforce, follow the [HTTPS setup](docs/salesforce-setup.md#6-start-the-service-and-check-https).
 
-# Independent secret that seals the state database.
-openssl rand -base64 32
-
-# For each agent, generate a high-entropy raw access key.
-# Give the raw key only to that agent; never put it in VOICEML_AGENTS.
-openssl rand -hex 32
-
-# Store only the raw key's SHA-256 hash as accessKeySha256.
-printf '%s' '<random-key>' | sha256sum
-```
-
-Keep `.secrets/` outside source control and do not reuse the production key or recording secret in development. For a stronger deployment, store these in your secret manager rather than a home-directory file. `VOICEML_AGENTS` is server-only configuration: it contains the signing secret and the access-key hash, not the raw agent access key. Avoid putting raw access keys in shell history, logs, or browser storage.
-
-### 3. Edit `.env`
-
-A minimal local configuration looks like this:
-
-```dotenv
-HOST=127.0.0.1
-PORT=3030
-PUBLIC_BASE_URL=https://salesforce-connector.example.com
-
-SCV_PRIVATE_KEY_FILE=/absolute/path/to/.secrets/scv-private-key.pem
-SCV_ALLOWED_ORG_IDS=00D000000000000AAA
-SCV_PROVIDER_NAME=voiceml
-
-VOICEML_ALLOWED_BASE_URLS=https://voiceml.voicetel.com
-# Required for agent sign-in. Replace every illustrative value; add each identity
-# with a distinct signingKeySid and its own accessKeySha256. Never store the raw
-# agent access key here. This JSON and its signing secret are server-only.
-VOICEML_AGENTS='{"agent_1":{"accountSid":"AC<32-hex-digits>","signingKeySid":"SK<32-hex-digits>","signingKeySecret":"replace-with-agent-1-signing-secret","outgoingApplicationSid":"AP<32-hex-digits>","accessKeySha256":"<64-hex-digits>"}}'
-VOICEML_TOKEN_TTL_SECONDS=3600
-SOFTPHONE_WSS_ORIGINS=
-RECORDING_LINK_SECRET=paste-the-openssl-random-value-here
-RECORDING_LINK_TTL_SECONDS=300
-SESSION_TTL_SECONDS=28800
-
-STATE_DATABASE_PATH=./data/connector.sqlite
-STATE_ENCRYPTION_KEY=paste-the-second-openssl-random-value-here
-
-SCV_ALLOW_INSECURE_DEV=false
-```
-
-`PUBLIC_BASE_URL` must be the exact HTTPS origin Salesforce and VoiceML can reach. It affects callback signature validation and recording URLs; do not leave it as an internal address in production.
-
-For each `VOICEML_AGENTS` entry, the raw random key given to the agent must hash to that entry’s `accessKeySha256`; the illustrative hash above is not a credential. The server looks up `identity`, requires the entered `accountSid` to match the entry, SHA-256 hashes `agentAccessKey`, and timing-safe compares the digest. The same entry fixes the signing key and outgoing TwiML application. Token minting rechecks the current binding: removing the entry or rotating its account, signing key/secret, application, or access-key hash causes reauthentication after the updated configuration is loaded.
-
-### 4. Start the connector
+### 3. Start the connector
 
 ```bash
 npm run dev
@@ -328,11 +281,11 @@ This starts:
 - Express on `http://127.0.0.1:3030` (API);
 - Vite on `http://127.0.0.1:8080` (browser connector, proxying `/api` to Express).
 
-Open `http://127.0.0.1:8080` for standalone development. The standalone buttons call the same adapter methods that Salesforce uses. A standalone tab has no Salesforce contact center, so SCRT Voice Call records are skipped there. Use **Sign out** before switching agents or renewing a session. Open `http://127.0.0.1:8080/messages` for SMS/MMS conversations, uploads, delivery status, and callback configuration.
+Open `http://127.0.0.1:8080/login.html` to sign in. The standalone buttons call the same adapter methods that Salesforce uses. A standalone tab has no Salesforce contact center, so SCRT Voice Call records are skipped there. Use **Sign out** before switching agents or renewing a session. Open `http://127.0.0.1:8080/messages.html` in the same tab for SMS/MMS conversations, uploads, delivery status, and callback configuration.
 
 For Salesforce, put both services behind one HTTPS origin and set that origin in `ConversationVendorInfo`. `npm run build && npm start` serves the built client and API together from Express, so no separate Vite process is needed.
 
-### 5. Sign in
+### 4. Sign in
 
 The login page has exactly six fields. The REST credential and the agent access key are different secrets and must not be interchanged.
 
@@ -435,7 +388,7 @@ Leave `SFDC_MESSAGING_ENABLED=false` until all required values are configured.
 Security notes:
 
 - Do not put VoiceML REST API keys, raw agent access keys, RTC signing secrets, RTC tokens, TURN credentials, or the SCRT private key in Vite variables, static resources, SFDX metadata, browser storage, or the browser bundle. `VOICEML_AGENTS` is server-only configuration and contains the signing secret and access-key hash; never put the raw agent access key in it.
-- Generate each agent access key with `openssl rand -hex 32`, give the raw value only to that agent, and store only `printf '%s' '<random-key>' | sha256sum` output as `accessKeySha256`. Do not use a human password or reuse a key between agents.
+- Use the agent CLI to generate and rotate access keys. Give the raw value only to the intended agent. Do not put keys in command arguments, shell history or logs.
 - Rotate `RECORDING_LINK_SECRET` independently of tenant credentials. Rotation invalidates outstanding playback links, which is normally desirable during an incident.
 - Protect the state file and `STATE_ENCRYPTION_KEY` together. The file holds sealed copies of tenant API keys, RTC signing secrets, access-key hashes, transcript text and message bodies; it is useless without the key, and the key should live in your secret manager, not in a shell history or a repository. Include the file in backups: without it a restore signs every agent out and loses queued work.
 - Set `SCV_ALLOWED_ORG_IDS` (or `SCV_ORG_ID`) even in a single-tenant deployment; SCRT stays off without one. The private key alone is not an authorization boundary for arbitrary orgs. Each agent session may update and transcribe only the Voice Calls it created, and an update may carry only the fields the connector sends (`isActiveCall`, `endTime`, `agentInteractionDuration`, `recordingLocation`, `totalRecordingDuration`).
@@ -451,23 +404,7 @@ Security notes:
 
 Repeat this for every Salesforce agent; do not share an RTC identity, signing key, or raw agent access key between agents.
 
-1. **Create the server-only `VOICEML_AGENTS` entry.** Key the JSON object by an identity of 1–121 ASCII letters, digits or underscores. Each value must contain `accountSid` (`AC…`), `signingKeySid` (`SK…`), `signingKeySecret`, `outgoingApplicationSid` (`AP…`), and `accessKeySha256` (64 hex). Use a distinct signing key per identity. Generate a separate raw access key with `openssl rand -hex 32`, give it only to that agent, and store only its hash using `printf '%s' '<random-key>' | sha256sum`. The server looks up the identity, requires the account to match, hashes the supplied key with SHA-256, and timing-safe compares it with the stored hash. Unique SK keys are required, but the actual boundary is this access-key check plus the server-side identity/account/key/application binding.
-
-   The CLI does this for you against a `VOICEML_AGENTS_FILE`. It validates every write exactly as the connector does at startup, writes the file owner-only, and prints a new access key once:
-
-   ```bash
-   export VOICEML_SIGNING_KEY_SECRET='<the SK key secret>'   # or pass --signing-secret-stdin
-   npm run agents -- add agent_1 --file data/agents.json \
-     --account AC<32-hex> --signing-key SK<32-hex> --application AP<32-hex> \
-     [--sip-domain tenant.vml.voice.tel] [--sip-server wss://edge.example.com:8443]
-   npm run agents -- rotate-key agent_1 --file data/agents.json        # new access key; old sessions re-authenticate
-   npm run agents -- set-signing-key agent_1 --file data/agents.json --signing-key SK<32-hex>
-   npm run agents -- set-sip agent_1 --file data/agents.json --clear
-   npm run agents -- list --file data/agents.json                       # no secrets printed
-   npm run agents -- check --file data/agents.json
-   ```
-
-   Restart the connector after a change; it reads the file at startup.
+1. **[Create the agent with the CLI](docs/salesforce-setup.md#4-add-the-first-agent).** `npm run agents` validates the account, signing key and application ID formats, writes an owner-only file and prints the generated access key once. Set `VOICEML_AGENTS_FILE` to that file and leave `VOICEML_AGENTS` empty. Restart after changes. See [key rotation and offboarding](docs/salesforce-setup.md#11-maintain-agent-access).
 2. **Issue the REST credential and the six login values.** VoiceML uses `Authorization: Basic base64(AccountSid:ApiKey)`; tenant source-CIDR policy must permit the connector host’s stable egress IP. Give the agent exactly `accountSid`, REST `apiKey`, `baseUrl`, `identity`, `agentAccessKey`, and `callerId`. The REST key is validated/used by the backend and cleared after login; the raw agent access key is also cleared. Neither is persisted in browser storage. Signing material and the outgoing application are never login fields.
 3. **Configure the server-fixed outgoing TwiML application.** Set the entry’s `outgoingApplicationSid` to the `AP…` application run by the RTC token; the browser cannot choose it. The application must deliberately use the case-sensitive `To`, `From`, and `VendorCallKey` parameters supplied by `Device.connect()`. **`From` is not automatic caller ID**; apply it explicitly in the application/workflow when it is the intended caller ID.
 4. **Enable registration for the identity on the account's SIP domain.** Without `sipDomain` the SDK registers at `<account-sid>.vml.voice.tel`, which VoiceML resolves to the account's first registration-enabled domain. With `sipDomain`/`sipServer` it registers there instead; the domain, its certificate, the token's account and the identity's registration authorization must all match. When `SOFTPHONE_WSS_ORIGINS` is set, every configured agent edge is added to the CSP automatically.
@@ -659,88 +596,12 @@ The bridge uses the following mappings:
 
 ## 🚀 Deploy into Salesforce
 
-### 1. Create the Salesforce certificate
+Follow the [Salesforce setup guide](docs/salesforce-setup.md) for commands and expected results:
 
-For a non-production org:
-
-```bash
-openssl genrsa -out scv-private-key.pem 2048
-openssl req -new -x509 \
-  -key scv-private-key.pem \
-  -out scv-public-certificate.pem \
-  -days 825 \
-  -subj "/CN=VoiceML Service Cloud Voice"
-```
-
-- Configure `SCV_PRIVATE_KEY_FILE` with the private key’s secret-mounted path.
-- Put the **public certificate** in `config/contact-center.xml`, replacing `REPLACE_WITH_PUBLIC_CERTIFICATE_PEM`.
-- Use separate key pairs for production and non-production.
-
-### 2. Set production connector URLs
-
-Edit:
-
-```text
-force-app/main/default/ConversationVendorInformation/voiceML.ConversationVendorInformation-meta.xml
-```
-
-Replace the development URLs:
-
-```xml
-<connectorUrl>https://127.0.0.1:8080</connectorUrl>
-<customLoginUrl>https://127.0.0.1:8080/login.html</customLoginUrl>
-```
-
-with the public HTTPS origin:
-
-```xml
-<connectorUrl>https://salesforce-connector.example.com</connectorUrl>
-<customLoginUrl>https://salesforce-connector.example.com/login.html</customLoginUrl>
-```
-
-`clientAuthMode=Custom` matches the VoiceML login page. `serverAuthMode=None` means this backend, not Salesforce OAuth, signs SCRT calls. Optional partner capabilities remain false because this slice does not ship their required Apex implementations.
-
-### 3. Create and validate a scratch org
-
-```bash
-sf org create scratch \
-  --definition-file config/project-scratch-def.json \
-  --alias voiceml-scv \
-  --set-default
-
-sf project deploy validate \
-  --source-dir force-app \
-  --target-org voiceml-scv
-```
-
-Deploy only after validation succeeds:
-
-```bash
-sf project deploy start \
-  --source-dir force-app \
-  --target-org voiceml-scv
-```
-
-`npm run sf:deploy` first checks that the metadata no longer names a development URL. To deploy it deliberately, for example to a scratch org, set `ALLOW_DEV_CONNECTOR_URL=true`.
-
-The project uses `sourceApiVersion=64.0`. Use a version supported by the org and installed CLI; stale tooling can fail on `ConversationVendorInformation`.
-
-### 4. Import and configure the Contact Center
-
-1. Insert the public certificate into `config/contact-center.xml`.
-2. Keep `reqVendorInfoApiName` as `voiceML`, or use the correct namespace-qualified value if a managed namespace is introduced.
-3. Import the XML through Contact Center setup.
-4. Assign the Service Cloud Voice and Omni-Channel permissions, presence statuses, queues/routing, and Contact Center membership required by the org.
-5. Keep the internal name `VoiceML_Contact_Center` consistent with the running connector’s SCRT configuration. Salesforce uses it as the SCRT JWT subject.
-
-### 5. Configure browser/network access
-
-- Add the connector HTTPS origin to relevant CSP Trusted Sites/remote-site configuration.
-- Allow the official RTC SDK’s WSS signalling, WebRTC media, STUN/TURN, VoiceML REST/callback traffic, and configured HTTPS EndpointEvents origins through the network firewall. Express does not carry SIP signalling or WebRTC media.
-- Keep `data:` in `media-src` for SDK sounds, the VoiceML HTTPS origins in `VOICEML_ALLOWED_BASE_URLS` in `connect-src`, and restrict WSS with `SOFTPHONE_WSS_ORIGINS` rather than leaving the production default `wss:` broad.
-- Allow microphone access in the browser and in Salesforce’s iframe delegation. The Express permissions policy alone is insufficient. Microphone selection is deferred to per-call `rtcConstraints`, avoiding hidden-iframe initialization prompts; the SDK owns remote audio.
-- Do not broaden or patch the official connector SDK’s Salesforce origin checks.
-- If agents need TURN, configure Cloudflare TURN or another relay server-side with `TURN_CLOUDFLARE_*`/`ICE_SERVERS`; there is no login-form ICE/TURN field. Refreshed lists are passed per call through `rtcConfiguration`.
+1. [Select the target org](docs/salesforce-setup.md#2-choose-the-salesforce-org) and [prepare VoiceML](docs/salesforce-setup.md#3-prepare-voiceml).
+2. [Configure the certificate and server](docs/salesforce-setup.md#5-configure-the-connector-host), then [check public HTTPS access](docs/salesforce-setup.md#6-start-the-service-and-check-https).
+3. [Deploy the vendor metadata and import the Contact Center](docs/salesforce-setup.md#7-deploy-and-import-the-contact-center). The checked-in URLs point to loopback; `npm run verify:metadata` should pass after replacing both.
+4. [Assign agent access](docs/salesforce-setup.md#8-give-the-agent-access) and [verify the first calls](docs/salesforce-setup.md#9-sign-in-and-test-calls).
 
 <a id="production-operation"></a>
 
