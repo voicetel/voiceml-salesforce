@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import { createApp } from '../server/app.js';
 import { EventHub } from '../server/event-hub.js';
 import { SessionStore } from '../server/session-store.js';
-import { ACCOUNT_SID, appConfig, CALL_SID, RECORDING_SID, sessionCredentials, tenant, VOICE_CALL_ID, testState } from './helpers.js';
+import { ACCOUNT_SID, appConfig, CALL_SID, RECORDING_SID, sessionCredentials, signInCredentials, tenant, VOICE_CALL_ID, testState } from './helpers.js';
 
 describe('connector HTTP API', () => {
     let server;
@@ -91,7 +91,7 @@ describe('connector HTTP API', () => {
         const response = await fetch(`${baseUrl}/api/public/session`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(sessionCredentials()),
+            body: JSON.stringify(signInCredentials()),
         });
         expect(response.status).toBe(201);
         expect(voicemlClient.validateCredentials).toHaveBeenCalledWith(sessionCredentials());
@@ -99,6 +99,43 @@ describe('connector HTTP API', () => {
         expect(created.sessionToken).toBeTruthy();
         expect(created.csrfToken).toBeTruthy();
         expect(created.apiKey).toBeUndefined();
+        expect(created.agentAccessKey).toBeUndefined();
+        expect(created.accessKeySha256).toBeUndefined();
+        expect(created.signingKeySecret).toBeUndefined();
+        expect(created.identity).toBe('agent1');
+    });
+
+    it('mints short-lived RTC tokens only for an authenticated agent session', async () => {
+        const denied = await fetch(`${baseUrl}/api/voiceml/token`, { method: 'POST' });
+        expect(denied.status).toBe(401);
+        const response = await authenticated('/api/voiceml/token', { method: 'POST', body: '{}' });
+        expect(response.status).toBe(200);
+        expect(response.headers.get('cache-control')).toBe('no-store');
+        const body = await response.json();
+        expect(body.identity).toBe('agent1');
+        expect(body.expiresAt).toBeTruthy();
+        expect(body.iceServers.length).toBeGreaterThan(0);
+        expect(body.apiKey).toBeUndefined();
+        expect(body.agentAccessKey).toBeUndefined();
+        expect(body.accessKeySha256).toBeUndefined();
+        expect(body.signingKeySecret).toBeUndefined();
+        expect(JSON.stringify(body)).not.toContain(sessionCredentials().signingKeySecret);
+        const [header, payload, signature] = body.token.split('.');
+        expect(header).toBeTruthy();
+        expect(signature).toBeTruthy();
+        const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+        expect(claims).toMatchObject({
+            iss: sessionCredentials().signingKeySid,
+            sub: ACCOUNT_SID,
+            grants: {
+                identity: 'agent1',
+                voice: {
+                    incoming: { allow: true },
+                    outgoing: { application_sid: sessionCredentials().outgoingApplicationSid },
+                },
+            },
+        });
+        expect(claims.exp - claims.iat).toBe(3600);
     });
 
     it('forwards VoiceCall creation to SCRT with the tenant payload', async () => {

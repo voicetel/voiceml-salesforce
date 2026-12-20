@@ -9,7 +9,6 @@ import {
     ContactsResult,
     GenericResult,
     HangupResult,
-    HoldToggleResult,
     InitResult,
     LogoutResult,
     MuteToggleResult,
@@ -40,6 +39,9 @@ function recordingSidFromUrl(value) {
 }
 
 export class VoiceMLSdk {
+    #authGeneration = 0;
+    #logoutPromise = null;
+
     constructor({
         api,
         softphone,
@@ -50,6 +52,10 @@ export class VoiceMLSdk {
         publish = publishEvent,
         publishFailure = publishError,
         now = () => new Date(),
+        clearSession = null,
+        logoutTimeoutMs = 10000,
+        setTimer = (callback, milliseconds) => setTimeout(callback, milliseconds),
+        clearTimer = (timer) => clearTimeout(timer),
     } = {}) {
         if (!api || !softphone) {
             throw new Error('api and softphone are required');
@@ -61,6 +67,10 @@ export class VoiceMLSdk {
         this.publish = publish;
         this.publishFailure = publishFailure;
         this.now = now;
+        this.clearSession = clearSession;
+        this.logoutTimeoutMs = logoutTimeoutMs;
+        this.setTimer = setTimer;
+        this.clearTimer = clearTimer;
         this.calls = new Map();
         this.sessions = new Map();
         this.callCenterConfig = {};
@@ -74,6 +84,7 @@ export class VoiceMLSdk {
         this.unsubscribers = [
             softphone.on('incoming', (event) => this.#runEvent(() => this.handleIncoming(event))),
             softphone.on('connected', (event) => this.#runEvent(() => this.handleConnected(event))),
+            softphone.on('identified', (event) => this.handleIdentified(event)),
             softphone.on('ended', (event) => this.#runEvent(() => this.handleEnded(event))),
             softphone.on('transcription', (event) => this.#runEvent(() => this.handleTranscription(event))),
             softphone.on('recording', (event) => this.#runEvent(() => this.handleRecording(event))),
@@ -87,9 +98,8 @@ export class VoiceMLSdk {
     }
 
     // TURN credentials expire (an hour by default) long before an agent
-    // session does, and the list captured at sign-in is baked into the
-    // softphone configuration. Refresh it from the connector before any
-    // call setup so a later call never dials with dead TURN credentials.
+    // session does. Refresh them before call setup; the RTC adapter passes the
+    // latest list to each new call through the SDK's per-call RTC configuration.
     // A failed refresh keeps the servers already configured.
     async #refreshIceServers() {
         if (typeof this.api.config !== 'function' || typeof this.softphone.updateIceServers !== 'function') {
@@ -133,36 +143,98 @@ export class VoiceMLSdk {
     }
 
     get initialized() {
-        return Boolean(this.agent);
+        return Boolean(this.agent && this.api.hasSession);
     }
 
     get ready() {
         return this.initialized && this.api.hasSession && this.softphone.ready;
     }
 
+    #registered() {
+        return typeof this.softphone.registered === 'boolean' ? this.softphone.registered : this.softphone.ready;
+    }
+
+    #activateSoftphone() {
+        const activated = this.softphone.activate?.();
+        return activated !== false && this.#registered();
+    }
+
+    #staleInitResult() {
+        return new InitResult({ showLogin: !this.api.hasSession || !this.softphone.ready });
+    }
+
     async init(callCenterConfig) {
-        this.callCenterConfig = callCenterConfig || {};
-        this.tenant = normalizeTenant(this.callCenterConfig);
-        this.agent = normalizeAgent(this.callCenterConfig, this.softphone.configuration || {});
+        const logout = this.#logoutPromise;
+        if (logout) {
+            await logout;
+        }
+        const generation = ++this.#authGeneration;
+        const nextConfig = callCenterConfig || {};
+        const tenant = normalizeTenant(nextConfig);
+        const agent = normalizeAgent(nextConfig, this.softphone.configuration || {});
         if (this.api.hasSession) {
             try {
-                await this.#refreshIceServers();
-                await this.softphone.start(this.softphone.configuration);
+                const started = await this.softphone.start(this.softphone.configuration, { deferActivation: true });
+                if (generation !== this.#authGeneration || started === false) {
+                    return this.#staleInitResult();
+                }
+                if (!this.#registered()) {
+                    throw new Error('VoiceML Device is not registered');
+                }
+                this.callCenterConfig = nextConfig;
+                this.tenant = tenant;
+                this.agent = agent;
+                if (!this.#activateSoftphone()) {
+                    throw new Error('VoiceML Device could not be activated');
+                }
                 this.agentStatus = Constants.AGENT_STATUS.ONLINE;
                 return new InitResult({});
             } catch (error) {
+                if (generation !== this.#authGeneration) {
+                    return this.#staleInitResult();
+                }
+                this.callCenterConfig = nextConfig;
+                this.tenant = tenant;
+                this.agent = agent;
                 this.reportError(error, Constants.SHARED_EVENT_TYPE.LOGIN_RESULT);
                 return new InitResult({ showLogin: true });
             }
         }
+        if (generation === this.#authGeneration) {
+            this.callCenterConfig = nextConfig;
+            this.tenant = tenant;
+            this.agent = agent;
+        }
         return new InitResult({ showLogin: true });
     }
 
-    async completeLogin() {
+    async completeLogin({ skipStart = false } = {}) {
+        const logout = this.#logoutPromise;
+        if (logout) {
+            await logout;
+        }
+        const generation = ++this.#authGeneration;
         try {
-            this.agent = normalizeAgent(this.callCenterConfig, this.softphone.configuration || {});
-            await this.#refreshIceServers();
-            await this.softphone.start(this.softphone.configuration);
+            if (!this.api.hasSession) {
+                throw new Error('VoiceML agent session is required');
+            }
+            const agent = normalizeAgent(this.callCenterConfig, this.softphone.configuration || {});
+            if (!skipStart) {
+                const started = await this.softphone.start(this.softphone.configuration, { deferActivation: true });
+                if (generation !== this.#authGeneration || started === false) {
+                    return 'superseded';
+                }
+            }
+            if (generation !== this.#authGeneration) {
+                return 'superseded';
+            }
+            if (!this.#registered()) {
+                throw new Error('VoiceML Device is not registered');
+            }
+            this.agent = agent;
+            if (!this.#activateSoftphone()) {
+                throw new Error('VoiceML Device could not be activated');
+            }
             this.agentStatus = Constants.AGENT_STATUS.ONLINE;
             this.#emit({
                 eventType: Constants.SHARED_EVENT_TYPE.LOGIN_RESULT,
@@ -170,31 +242,101 @@ export class VoiceMLSdk {
             });
             return true;
         } catch (error) {
-            this.reportError(error, Constants.SHARED_EVENT_TYPE.LOGIN_RESULT);
-            this.#emit({
-                eventType: Constants.SHARED_EVENT_TYPE.LOGIN_RESULT,
-                payload: new GenericResult({ success: false }),
-            });
+            if (generation !== this.#authGeneration) {
+                return 'superseded';
+            }
+            this.loginFailed(error);
             return false;
         }
     }
 
-    async logout() {
-        const errors = [];
+    loginFailed(error) {
+        this.reportError(error, Constants.SHARED_EVENT_TYPE.LOGIN_RESULT);
+        this.#emit({
+            eventType: Constants.SHARED_EVENT_TYPE.LOGIN_RESULT,
+            payload: new GenericResult({ success: false }),
+        });
+    }
+
+    logout() {
+        if (this.#logoutPromise) {
+            return this.#logoutPromise;
+        }
+        // Once logout starts, newer init/login operations wait for it. The old
+        // server session must never be reused after the server revoked it.
+        this.#authGeneration += 1;
+        const operation = this.#performLogout();
+        this.#logoutPromise = operation;
+        const clear = () => {
+            if (this.#logoutPromise === operation) {
+                this.#logoutPromise = null;
+            }
+        };
+        operation.then(clear, clear);
+        return operation;
+    }
+
+    async #waitForRevocation(request) {
+        let timer = null;
+        const timeout = new Promise((_, reject) => {
+            timer = this.setTimer(() => {
+                const seconds = Math.ceil(this.logoutTimeoutMs / 1000);
+                reject(new Error(`VoiceML server logout did not complete within ${seconds} second${seconds === 1 ? '' : 's'}; the local session was cleared`));
+            }, this.logoutTimeoutMs);
+            timer?.unref?.();
+        });
         try {
-            await this.softphone.stop();
+            return await Promise.race([request, timeout]);
+        } finally {
+            if (timer !== null) {
+                this.clearTimer(timer);
+            }
+        }
+    }
+
+    async #performLogout() {
+        const api = this.api;
+        const errors = [];
+        // Start both operations without awaiting either one. In particular, a
+        // stalled Device stop cannot gate revocation, local cleanup or the timer.
+        let stop;
+        try {
+            stop = this.softphone.stop();
+        } catch (error) {
+            stop = Promise.reject(error);
+        }
+        const hadSession = api.hasSession;
+        let revocation;
+        try {
+            revocation = hadSession ? api.logout() : Promise.resolve();
+        } catch (error) {
+            revocation = Promise.reject(error);
+        }
+
+        // Clear local authority immediately after starting both operations.
+        try {
+            api.setSession(null);
         } catch (error) {
             errors.push(error);
         }
         try {
-            if (this.api.hasSession) {
-                await this.api.logout();
+            this.clearSession?.();
+        } catch (error) {
+            errors.push(error);
+        }
+        this.agent = null;
+        this.agentStatus = Constants.AGENT_STATUS.OFFLINE;
+        this.agentStatusInfo = null;
+        try {
+            const results = await this.#waitForRevocation(Promise.allSettled([stop, revocation]));
+            for (const result of results) {
+                if (result.status === 'rejected') {
+                    errors.push(result.reason);
+                }
             }
         } catch (error) {
             errors.push(error);
         }
-        this.api.setSession(null);
-        this.agentStatus = Constants.AGENT_STATUS.OFFLINE;
         const success = errors.length === 0;
         if (!success) {
             this.reportError(errors[0], Constants.SHARED_EVENT_TYPE.LOGOUT_RESULT);
@@ -361,7 +503,10 @@ export class VoiceMLSdk {
 
     #recordByEvent(event) {
         if (event.sessionId) {
-            return this.#recordBySession(event.sessionId);
+            const record = this.#recordBySession(event.sessionId);
+            if (record) {
+                return record;
+            }
         }
         if (event.providerCallId) {
             return [...this.calls.values()].find((record) => record.providerCallId === event.providerCallId) || null;
@@ -434,13 +579,23 @@ export class VoiceMLSdk {
         try {
             const voiceCall = this.tenant ? await this.api.createVoiceCall(this.tenant, this.#voiceCallPayload(record, 'Inbound')) : null;
             record.phoneCall.callAttributes.voiceCallId = voiceCall?.voiceCallId;
+            if (record.phoneCall.state === Constants.CALL_STATE.ENDED) {
+                // The caller can cancel while SCRT creation is in flight. The
+                // first finalization had no VoiceCall ID yet; now that it exists,
+                // complete that record instead of publishing a late CALL_STARTED.
+                await record.finalization;
+                await this.#updateScrt(record, this.#finalUpdate(record));
+                return;
+            }
             this.#emit({
                 eventType: Constants.VOICE_EVENT_TYPE.CALL_STARTED,
                 payload: new CallResult({ call: record.phoneCall }),
             });
         } catch (error) {
             record.suppressProviderHangup = true;
-            await this.softphone.decline(event.sessionId, 503);
+            if (record.phoneCall.state !== Constants.CALL_STATE.ENDED) {
+                await this.softphone.decline(event.sessionId, 503);
+            }
             await this.finalizeCall(record, TERMINAL_REASON);
             throw error;
         }
@@ -462,6 +617,13 @@ export class VoiceMLSdk {
         record.answeredAt ||= this.now();
         record.phoneCall.state = Constants.CALL_STATE.CONNECTED;
         record.phoneCall.callInfo.callStateTimestamp = record.answeredAt;
+    }
+
+    handleIdentified(event) {
+        const record = this.#recordBySession(event.sessionId);
+        if (record && record.phoneCall.state !== Constants.CALL_STATE.ENDED) {
+            this.#bindSession(record, event.sessionId, event.providerCallId);
+        }
     }
 
     async handleConnected(event) {
@@ -500,7 +662,7 @@ export class VoiceMLSdk {
     // before anyone answered ends with `error`; the provider's own text is kept
     // off the wire. An agent command already owns its call's outcome.
     async handleEnded(event) {
-        const record = this.#recordBySession(event.sessionId);
+        const record = this.#recordByEvent(event);
         if (record) {
             const failed = !record.answeredAt && event.reason === 'failed' && !record.suppressProviderHangup;
             record.endDetail = event.detail || null;
@@ -508,10 +670,10 @@ export class VoiceMLSdk {
         }
     }
 
-    // The softphone took itself offline because its SIP registration was lost.
+    // The official SDK reports registration loss and performs reconnection.
     handleUnregistered() {
         if (this.agentStatus !== Constants.AGENT_STATUS.OFFLINE) {
-            this.reportError(new ConnectorError('VoiceML SIP registration was lost; waiting for reconnection'));
+            this.reportError(new ConnectorError('VoiceML registration was lost; waiting for the SDK to reconnect'));
         }
     }
 
@@ -535,6 +697,14 @@ export class VoiceMLSdk {
                 payload: new HangupResult({ calls: [record.phoneCall] }),
             });
         }
+        await this.#updateScrt(record, this.#finalUpdate(record));
+        this.#emit({
+            eventType: Constants.VOICE_EVENT_TYPE.AFTER_CALL_WORK_STARTED,
+            payload: { callId: record.callId },
+        });
+    }
+
+    #finalUpdate(record) {
         const update = {
             isActiveCall: false,
             endTime: record.endedAt.toISOString(),
@@ -542,18 +712,19 @@ export class VoiceMLSdk {
         if (record.answeredAt) {
             update.agentInteractionDuration = Math.max(0, Math.round((record.endedAt - record.answeredAt) / 1000));
         }
+        return update;
+    }
+
+    async #updateScrt(record, update) {
         const scrt = this.#scrtTarget(record);
-        if (scrt) {
-            try {
-                await this.api.updateVoiceCall(scrt.tenant, scrt.voiceCallId, update);
-            } catch (error) {
-                this.reportError(error);
-            }
+        if (!scrt) {
+            return;
         }
-        this.#emit({
-            eventType: Constants.VOICE_EVENT_TYPE.AFTER_CALL_WORK_STARTED,
-            payload: { callId: record.callId },
-        });
+        try {
+            await this.api.updateVoiceCall(scrt.tenant, scrt.voiceCallId, update);
+        } catch (error) {
+            this.reportError(error);
+        }
     }
 
     async endWrapup(call) {
@@ -581,28 +752,22 @@ export class VoiceMLSdk {
         return new MuteToggleResult({ isMuted, call: record.phoneCall, isGlobal: true });
     }
 
-    async hold(call) {
-        return this.#setHold(call, true);
+    async hold() {
+        throw new ConnectorError(
+            'Hold is not supported by the official VoiceML RTC SDK',
+            VOICE_ERROR_TYPE.CAN_NOT_TOGGLE_HOLD,
+        );
     }
 
-    async resume(call) {
-        return this.#setHold(call, false);
-    }
-
-    async #setHold(call, isOnHold) {
-        const record = this.#record(call);
-        await this.softphone.hold(record.sessionId, isOnHold);
-        record.phoneCall.callInfo.isOnHold = isOnHold;
-        record.phoneCall.callAttributes.isOnHold = isOnHold;
-        return new HoldToggleResult({
-            isCustomerOnHold: isOnHold,
-            isThirdPartyOnHold: false,
-            calls: [record.phoneCall],
-        });
+    async resume() {
+        throw new ConnectorError(
+            'Resume is not supported by the official VoiceML RTC SDK',
+            VOICE_ERROR_TYPE.CAN_NOT_RESUME_CALL,
+        );
     }
 
     async sendDigits(digits) {
-        requireCondition(/^[0-9*#ABCD]+$/i.test(digits || ''), 'DTMF digits contain an invalid character', Constants.VOICE_ERROR_TYPE.INVALID_PARAMS);
+        requireCondition(/^[0-9*#w]+$/.test(digits || ''), 'DTMF digits contain an invalid character', Constants.VOICE_ERROR_TYPE.INVALID_PARAMS);
         const record = this.#record();
         await this.softphone.sendDigits(record.sessionId, digits);
     }

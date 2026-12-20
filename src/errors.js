@@ -7,6 +7,8 @@ export const VOICE_ERROR_TYPE = Object.freeze(Object.fromEntries(
         'GENERIC_ERROR',
         'CAN_NOT_SET_AGENT_CONFIG',
         'CAN_NOT_TOGGLE_RECORD',
+        'CAN_NOT_TOGGLE_HOLD',
+        'CAN_NOT_RESUME_CALL',
         'CAN_NOT_SWAP_PARTICIPANTS',
         'CAN_NOT_CONFERENCE',
         'CAN_NOT_ADD_PARTICIPANT',

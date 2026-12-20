@@ -35,7 +35,7 @@ describe('default adapter wiring', () => {
     it('accepts an inbound call with the real default idGenerator', async () => {
         const { sdk, api, softphone } = defaultSdk();
         await sdk.init(callCenterConfig());
-        softphone.emit('incoming', { sessionId: 'sip-inbound-1', from: CUSTOMER_NUMBER, providerCallId: CALL_SID });
+        softphone.emit('incoming', { sessionId: 'rtc-inbound-1', from: CUSTOMER_NUMBER, providerCallId: CALL_SID });
         await tick();
         const call = sdk.getActiveCalls().activeCalls[0];
         expect(call.callId).toMatch(/^scv-[0-9a-f]{8}-/);
@@ -82,7 +82,7 @@ describe('default adapter wiring', () => {
         await failed.sdk.init(callCenterConfig());
         failed.sdk.publish = vi.fn();
         await failed.sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
-        failed.softphone.emit('ended', { sessionId: 'sip-outbound-1', reason: 'failed', detail: 'Busy Here' });
+        failed.softphone.emit('ended', { sessionId: 'rtc-outbound-1', reason: 'failed', detail: 'Busy Here' });
         await tick();
         expect(hangupReasons(failed.sdk)).toEqual([Constants.HANGUP_REASON.PHONE_CALL_ERROR]);
         expect(JSON.stringify(failed.sdk.publish.mock.calls)).not.toContain('Busy Here');
@@ -90,10 +90,10 @@ describe('default adapter wiring', () => {
         const answered = defaultSdk();
         await answered.sdk.init(callCenterConfig());
         answered.sdk.publish = vi.fn();
-        answered.softphone.emit('incoming', { sessionId: 'sip-inbound-1', from: CUSTOMER_NUMBER, providerCallId: CALL_SID });
+        answered.softphone.emit('incoming', { sessionId: 'rtc-inbound-1', from: CUSTOMER_NUMBER, providerCallId: CALL_SID });
         await tick();
         await answered.sdk.acceptCall(answered.sdk.getActiveCalls().activeCalls[0]);
-        answered.softphone.emit('ended', { sessionId: 'sip-inbound-1', reason: 'ended', detail: 'remote bye' });
+        answered.softphone.emit('ended', { sessionId: 'rtc-inbound-1', reason: 'ended', detail: 'remote bye' });
         await tick();
         expect(hangupReasons(answered.sdk)).toEqual([Constants.HANGUP_REASON.PHONE_CALL_ENDED]);
 
@@ -103,7 +103,7 @@ describe('default adapter wiring', () => {
         cancelled.sdk.publish = vi.fn();
         const ringing = await cancelled.sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
         cancelled.softphone.end.mockImplementation(async () => {
-            cancelled.softphone.emit('ended', { sessionId: 'sip-outbound-1', reason: 'failed', detail: 'Request cancelled' });
+            cancelled.softphone.emit('ended', { sessionId: 'rtc-outbound-1', reason: 'failed', detail: 'Request cancelled' });
         });
         await cancelled.sdk.endCall(ringing.call);
         expect(hangupReasons(cancelled.sdk)).toEqual([]);
@@ -120,7 +120,7 @@ describe('default adapter wiring', () => {
             throw new TypeError('Cannot read properties of undefined (reading postMessage)');
         };
         expect(() => sdk.reportError(new Error('softphone failure'))).not.toThrow();
-        softphone.emit('incoming', { sessionId: 'sip-inbound-1', from: CUSTOMER_NUMBER, providerCallId: CALL_SID });
+        softphone.emit('incoming', { sessionId: 'rtc-inbound-1', from: CUSTOMER_NUMBER, providerCallId: CALL_SID });
         await tick();
         expect(sdk.getActiveCalls().activeCalls).toHaveLength(1);
         sdk.publish = () => Promise.reject(new Error('channel closed'));

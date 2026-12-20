@@ -19,7 +19,7 @@ async function parseResponse(response) {
 }
 
 export class ConnectorApi {
-    constructor({ fetchImpl = globalThis.fetch, session = null } = {}) {
+    constructor({ fetchImpl = globalThis.fetch?.bind(globalThis), session = null } = {}) {
         if (!fetchImpl) {
             throw new Error('fetch is required');
         }
@@ -65,6 +65,10 @@ export class ConnectorApi {
 
     logout() {
         return this.request('/session/logout', { method: 'POST', body: {} });
+    }
+
+    createRtcToken() {
+        return this.request('/voiceml/token', { method: 'POST', body: {} });
     }
 
     createVoiceCall(tenant, call) {

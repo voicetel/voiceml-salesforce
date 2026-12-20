@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { chromium } from 'playwright';
+import { createApp } from '../server/app.js';
+import { loadConfig } from '../server/config.js';
+import { openState } from '../server/state-db.js';
+
+const staging = process.argv.includes('--staging');
+const fields = ['accountSid', 'apiKey', 'baseUrl', 'identity', 'agentAccessKey', 'callerId'];
+const secret = () => randomBytes(32).toString('hex');
+
+function stagingConfig() {
+    const { VERIFY_ORIGIN, VERIFY_AGENT_JSON } = process.env;
+    if (!VERIFY_ORIGIN || !VERIFY_AGENT_JSON) throw new Error('Set VERIFY_ORIGIN and VERIFY_AGENT_JSON');
+    const url = new URL(VERIFY_ORIGIN);
+    assert(url.protocol === 'https:' && url.origin === VERIFY_ORIGIN, 'Expected a bare HTTPS staging origin');
+    const agent = JSON.parse(VERIFY_AGENT_JSON);
+    assert(fields.every(key => typeof agent[key] === 'string' && agent[key].trim()), 'Missing agent fields');
+    return { origin: url.origin, agent };
+}
+
+async function localConfig() {
+    const agent = {
+        accountSid: `AC${'1'.repeat(32)}`, apiKey: secret(), baseUrl: 'https://voiceml.voicetel.com',
+        identity: 'browser_test', agentAccessKey: secret(), callerId: '+18025550191',
+    };
+    const config = loadConfig({
+        VOICEML_AGENTS: JSON.stringify({ [agent.identity]: {
+            accountSid: agent.accountSid, signingKeySid: `SK${'2'.repeat(32)}`, signingKeySecret: secret(),
+            outgoingApplicationSid: `AP${'3'.repeat(32)}`,
+            accessKeySha256: createHash('sha256').update(agent.agentAccessKey).digest('hex'),
+        } }),
+        RECORDING_LINK_SECRET: secret(), STATE_ENCRYPTION_KEY: secret(),
+    });
+    const state = await openState({ filePath: ':memory:', encryptionKey: config.stateEncryptionKey });
+    const app = createApp({ config, state, fetchImpl: async url => {
+        assert(new URL(url).pathname.endsWith('/IncomingPhoneNumbers.json'));
+        return Response.json({ incoming_phone_numbers: [] });
+    } });
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    config.publicBaseUrl = `http://127.0.0.1:${server.address().port}`;
+    return { origin: config.publicBaseUrl, agent, serverConfig: config, async close() {
+        server.close();
+        server.closeAllConnections();
+        await state.close();
+    } };
+}
+
+// Run the bundled Device and sip.js against an in-browser registrar. No
+// connection leaves Chromium, even for SDK telemetry or an unexpected URL.
+async function isolate(page, origin) {
+    await page.route('**/*', route => new URL(route.request().url()).origin === origin
+        ? route.continue() : route.abort());
+    await page.routeWebSocket(/.*/, socket => socket.onMessage(message => {
+        if (!message.toString().startsWith('REGISTER ')) return;
+        const headers = message.toString().split('\r\n')
+            .filter(line => /^(Via|From|To|Call-ID|CSeq|Contact|Expires):/i.test(line))
+            .map(line => /^To:/i.test(line) ? `${line};tag=local` : line);
+        socket.send(['SIP/2.0 200 OK', ...headers, 'Content-Length: 0', '', ''].join('\r\n'));
+    }));
+}
+
+async function verifyFrames(page, { origin, agent, serverConfig }) {
+    // Simulate the two sibling frames under a Salesforce origin allowed by CSP.
+    const host = 'https://fixture.lightning.force.com/';
+    const embedded = 'https://connector.test';
+    serverConfig.publicBaseUrl = embedded;
+    await page.route(`${embedded}/**`, async route => {
+        const { pathname, search } = new URL(route.request().url());
+        // route.fetch buffers the whole response; don't proxy an endless stream.
+        if (pathname.startsWith('/api/public/events/')) return route.fulfill({ status: 204 });
+        const response = await route.fetch({ url: `${origin}${pathname}${search}`, maxRedirects: 0 });
+        await route.fulfill({ response });
+    });
+    await page.route(host, route => route.fulfill({
+        contentType: 'text/html',
+        body: `<iframe id="connector" src="${embedded}/"></iframe><iframe id="login" src="${embedded}/login.html"></iframe>`,
+    }));
+    await page.goto(host);
+    const login = page.frameLocator('#login');
+    const connector = page.frameLocator('#connector');
+    await connector.getByText('VoiceML connector is waiting for sign-in.').waitFor();
+    for (const field of fields) await login.locator(`[name="${field}"]`).fill(agent[field]);
+    await login.locator('button[type=submit]').click();
+    await login.getByRole('button', { name: 'Connected', exact: true }).waitFor();
+    await connector.getByText('VoiceML connected to Salesforce.').waitFor();
+    for (const key of ['apiKey', 'agentAccessKey']) assert.equal(await login.locator(`[name="${key}"]`).inputValue(), '');
+    console.log('PASS: embedded login acknowledgement and credential clearing (simulated parent)');
+}
+
+async function verify(page, config) {
+    const { origin, agent } = config;
+    page.setDefaultTimeout(staging ? 60000 : 10000);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    if (!staging) await isolate(page, origin);
+    const response = await page.goto(`${origin}/login.html`);
+    assert(response.ok() && page.url() === `${origin}/login.html`, 'Unexpected login URL');
+    assert(response.headers()['content-security-policy'], 'Missing CSP');
+    assert.deepEqual(await page.locator('#login-form input[name]').evaluateAll(inputs => inputs.map(i => i.name)), fields);
+    for (const field of fields) await page.locator(`[name="${field}"]`).fill(agent[field]);
+    const submit = page.locator('button[type=submit]');
+    assert.deepEqual(errors, []);
+    const endpoint = path => res => res.url() === `${origin}/api/${path}`;
+    if (!staging) {
+        await page.locator('[name=agentAccessKey]').fill('wrong');
+        const [denied] = await Promise.all([page.waitForResponse(endpoint('public/session')), submit.click()]);
+        assert.equal(denied.status(), 403);
+        await page.locator('#login-error').waitFor({ state: 'visible' });
+        await page.locator('[name=agentAccessKey]').fill(agent.agentAccessKey);
+        console.log('PASS: rejected invalid agent credentials');
+    }
+    const tokens = [];
+    page.on('response', res => {
+        if (endpoint('voiceml/token')(res)) tokens.push(res);
+    });
+    const [created] = await Promise.all([page.waitForResponse(endpoint('public/session')), submit.click()]);
+    assert.equal(created.status(), 201);
+    const session = await created.json();
+    const headers = { Authorization: `Bearer ${session.sessionToken}`, 'X-CSRF-Token': session.csrfToken };
+    const request = page.request;
+    let revoked = false;
+    try {
+        assert.match(created.headers()['cache-control'], /no-store/);
+        assert(!['apiKey', 'agentAccessKey', 'signingKeySecret', 'accessKeySha256'].some(key => key in session));
+        await page.waitForURL(`${origin}/`);
+        await page.locator('#dial:enabled').waitFor();
+        const storage = await page.evaluate(() => JSON.stringify([globalThis.sessionStorage, globalThis.localStorage]));
+        assert(tokens.length >= 2, 'Expected RTC token issuance before and after redirect');
+        for (const res of tokens) {
+            assert(res.ok());
+            assert.match(res.headers()['cache-control'], /no-store/);
+        }
+        const { token } = await tokens.at(-1).json();
+        assert(token && !storage.includes(token));
+        assert(storage.includes('voiceml-salesforce.session.v2'));
+        assert(!storage.includes(agent.apiKey) && !storage.includes(agent.agentAccessKey));
+        assert(!/signingKeySecret|accessKeySha256|iceServers|voiceml-salesforce\.session\.v1/.test(storage));
+        console.log('PASS: login, RTC registration, redirect, standalone readiness and browser storage');
+        const [logout] = await Promise.all([page.waitForResponse(endpoint('session/logout')), page.locator('#logout').click()]);
+        assert(logout.ok());
+        await page.locator('#dial:disabled').waitFor();
+        assert(await page.evaluate(() => !globalThis.sessionStorage.getItem('voiceml-salesforce.session.v2')));
+        const status = await request.get(`${origin}/api/session`, { headers, maxRedirects: 0 });
+        assert.equal(status.status(), 401);
+        revoked = true;
+        assert.deepEqual(errors, []);
+        console.log('PASS: logout, session revocation and disabled dialing');
+    } finally {
+        if (!revoked) await request.post(`${origin}/api/session/logout`, { headers, maxRedirects: 0 });
+    }
+    if (!staging) await verifyFrames(page, config);
+    assert.deepEqual(errors, []);
+}
+
+async function main() {
+    if (staging) console.log('Checking VERIFY_ORIGIN and VERIFY_AGENT_JSON for a dedicated staging agent');
+    const config = staging ? stagingConfig() : await localConfig();
+    if (staging) console.log('Starting live standalone verification');
+    let browser;
+    try {
+        browser = await chromium.launch();
+        await verify(await browser.newPage(), config);
+    } finally {
+        await browser?.close();
+        await config.close?.();
+    }
+}
+
+main().catch(error => {
+    // Playwright diagnostics can contain form values and session URLs.
+    console.error(staging ? 'Staging verification failed. Check configuration and the last completed step.' : error);
+    process.exitCode = 1;
+});

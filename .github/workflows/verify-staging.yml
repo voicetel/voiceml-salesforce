@@ -1,0 +1,29 @@
+name: Verify staging registration
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency: voiceml-staging-agent
+
+jobs:
+  register:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium --only-shell
+      - run: npm run verify:staging
+        env:
+          VERIFY_ORIGIN: ${{ vars.VERIFY_ORIGIN }}
+          VERIFY_AGENT_JSON: ${{ secrets.VERIFY_AGENT_JSON }}

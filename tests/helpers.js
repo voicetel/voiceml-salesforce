@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { vi } from 'vitest';
 import { EventEmitter } from '../src/events.js';
 import { VoiceMLSdk } from '../src/voiceml-sdk.js';
@@ -12,6 +13,7 @@ export const AGENT_ID = '005000000000000AAA';
 export const VOICE_CALL_ID = '0LQ000000000000AAA';
 // The key the tests seal their state databases with, independent of every other test secret.
 export const STATE_ENCRYPTION_KEY = 'test-only-state-encryption-key-0123456789abcdef';
+export const AGENT_ACCESS_KEY = 'test-only-agent-access-key';
 
 // A state database for one test. In memory unless a path is given, so nothing
 // is left on disk; a path is what a restart test reopens.
@@ -43,21 +45,17 @@ export class FakeSoftphone extends EventEmitter {
     constructor() {
         super();
         this.configuration = {
-            sipUsername: 'agent1',
-            sipPassword: 'not-a-real-password',
-            sipDomain: 'example.vml.voice.tel',
-            wssServer: 'wss://example.vml.voice.tel:8443',
+            identity: 'agent1',
             callerId: CALLER_ID,
         };
         this.ready = false;
         this.start = vi.fn(async () => { this.ready = true; });
         this.stop = vi.fn(async () => { this.ready = false; });
-        this.dial = vi.fn(async () => ({ sessionId: 'sip-outbound-1', providerCallId: CALL_SID }));
+        this.dial = vi.fn(async () => ({ sessionId: 'rtc-outbound-1', providerCallId: CALL_SID }));
         this.accept = vi.fn(async () => {});
         this.decline = vi.fn(async () => {});
         this.end = vi.fn(async () => {});
         this.mute = vi.fn(async () => {});
-        this.hold = vi.fn(async () => {});
         this.sendDigits = vi.fn(async () => {});
         this.updateIceServers = vi.fn(() => true);
     }
@@ -83,7 +81,7 @@ export function fakeApi() {
     };
 }
 
-export function makeSdk({ api = fakeApi(), softphone = new FakeSoftphone(), ready = true } = {}) {
+export function makeSdk({ api = fakeApi(), softphone = new FakeSoftphone(), ready = true, clearSession = null, logoutTimeoutMs, setTimer, clearTimer } = {}) {
     if (ready) {
         softphone.ready = true;
     }
@@ -98,6 +96,10 @@ export function makeSdk({ api = fakeApi(), softphone = new FakeSoftphone(), read
         connectorOrigin: 'https://connector.example.com',
         idGenerator: () => `test-${++id}`,
         now: () => new Date('2026-12-08T12:00:00.000Z'),
+        clearSession,
+        logoutTimeoutMs,
+        setTimer,
+        clearTimer,
     });
     return { sdk, api, softphone, publish, publishFailure };
 }
@@ -127,17 +129,38 @@ export function appConfig(overrides = {}) {
         sessionTtlSeconds: 3600,
         sessionMaxActive: 1000,
         sessionRateLimitPerMinute: 30,
+        voicemlTokenTtlSeconds: 3600,
         syncMaxPages: 20,
         voicemlAllowedAccountSids: [],
+        voicemlAgents: new Map([['agent1', agentCredentials()]]),
         requestTimeoutMs: 1000,
         ...overrides,
     };
 }
 
-export function sessionCredentials() {
+export function agentCredentials() {
     return {
         accountSid: ACCOUNT_SID,
+        signingKeySid: `SK${'2'.repeat(32)}`,
+        signingKeySecret: 'test-only-signing-key-secret',
+        outgoingApplicationSid: `AP${'3'.repeat(32)}`,
+        accessKeySha256: createHash('sha256').update(AGENT_ACCESS_KEY).digest('hex'),
+    };
+}
+
+// Stored server-side session fields, used by store and token-route tests.
+export function sessionCredentials() {
+    return {
         apiKey: 'test-only-api-key',
         baseUrl: 'https://voiceml.voicetel.com',
+        identity: 'agent1',
+        ...agentCredentials(),
     };
+}
+
+// The browser sends only these fields; RTC signing material comes from the
+// server-side VOICEML_AGENTS entry instead.
+export function signInCredentials() {
+    const { accountSid, apiKey, baseUrl, identity } = sessionCredentials();
+    return { accountSid, apiKey, baseUrl, identity, agentAccessKey: AGENT_ACCESS_KEY };
 }

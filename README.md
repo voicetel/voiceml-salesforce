@@ -1,17 +1,17 @@
 # 📞 VoiceML for Salesforce Service Cloud Voice
 
-**A self-hosted VoiceML partner-telephony and messaging connector for Salesforce, with real SIP/WebRTC calling, Voice Call records, recording playback, transcription events, and SMS/MMS conversations.**
+**A self-hosted VoiceML partner-telephony and messaging connector for Salesforce, with official VoiceML RTC SDK WebRTC calling, Voice Call records, recording playback, transcription events, and SMS/MMS conversations.**
 
-This repository connects Salesforce Omni-Channel and Service Cloud Messaging to VoiceML without Twilio Flex, TaskRouter, or Salesforce’s simulated telephony demo. Agents work in Salesforce’s standard softphone and messaging UIs, or the included standalone conversation UI. Voice audio travels directly between the agent’s browser and VoiceML over SIP over secure WebSocket (WSS) and WebRTC; SMS/MMS uses VoiceML’s Twilio-compatible Messages API and signed event callbacks.
+This repository connects Salesforce Omni-Channel and Service Cloud Messaging to VoiceML without Twilio Flex, TaskRouter, or Salesforce’s simulated telephony demo. Agents work in Salesforce’s standard softphone and messaging UIs, or the included standalone conversation UI. Browser voice signalling and WebRTC media are owned by the official `@voicetel.com/voiceml-rtc` 0.4.0 `Device`/`Call` SDK and travel directly between the agent’s browser and VoiceML; Express does not proxy SIP signalling or WebRTC media. SMS/MMS uses VoiceML’s Twilio-compatible Messages API and signed event callbacks.
 
-![Version](https://img.shields.io/badge/version-0.1.0-blue)
+![Version](https://img.shields.io/badge/version-0.2.0-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A522.13-blue)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause-green)
-![Tests](https://img.shields.io/badge/tests-254%20unit-brightgreen)
-![Calling](https://img.shields.io/badge/calling-SIP%20%2F%20WebRTC-blue)
+![Tests](https://img.shields.io/badge/tests-run%20npm%20test-blue)
+![Calling](https://img.shields.io/badge/calling-VoiceML%20RTC%20%2F%20WebRTC-blue)
 ![Messaging](https://img.shields.io/badge/messaging-SMS%20%2F%20MMS-blue)
 
-> **Status:** initial vertical slice. The connector, backend, SIP adapter, tests, production build, and Salesforce metadata are in place. Live Salesforce-org and PSTN verification is still required before a production rollout. See [Current limitations](#current-limitations) and [Verification](#verification).
+> **Status:** initial vertical slice. The connector, backend, official RTC adapter, tests, production build, and Salesforce metadata are in place. **Live Salesforce-org, VoiceML/TwiML, PSTN, recording/callback, and network verification is still required before a production rollout.** Hold/resume is not available in SDK 0.4.0 and is deliberately disabled. See [Current limitations](#current-limitations) and [Verification](#verification).
 
 ## 📚 Table of Contents
 
@@ -40,7 +40,7 @@ This repository connects Salesforce Omni-Channel and Service Cloud Messaging to 
 
 ## 🏗️ How it works
 
-There are three separate integration planes. Keeping them distinct is important: replacing Salesforce’s SCRT API with VoiceML REST calls, or replacing VoiceML media with Salesforce events, does not produce a working connector.
+There are separate integration planes. Keeping them distinct is important: replacing Salesforce’s SCRT API with VoiceML REST calls, or replacing VoiceML media with Salesforce events, does not produce a working connector.
 
 ```text
  Salesforce Omni-Channel / Service Cloud Voice
@@ -48,8 +48,9 @@ There are three separate integration planes. Keeping them distinct is important:
          ▼
  VoiceML browser connector (this repository)
          │
-         ├── SIP registration + calls over WSS ──► VoiceML SIP domain / OpenSIPS
-         │        WebRTC audio (Opus-first platform policy)
+         ├── official @voicetel.com/voiceml-rtc 0.4.0 Device/Call API
+         │        SDK-owned WSS signalling + WebRTC audio (Opus-first)
+         │        sip.js 0.21.2 is only the SDK's exact peer dependency
          │
          └── HTTPS, expiring agent session + CSRF token
                           │
@@ -62,7 +63,7 @@ There are three separate integration planes. Keeping them distinct is important:
                      │            │
                      ▼            ▼
               VoiceML REST     Salesforce SCRT
-              resources        /telephony/v1
+              recordings/messages /telephony/v1
                │                    ▲
                │                    │
                └── signed recording/transcription callbacks
@@ -70,10 +71,10 @@ There are three separate integration planes. Keeping them distinct is important:
 ```
 
 - **Salesforce connector protocol:** the official `@salesforce/scv-connector-base` package is consumed **unmodified**.
-- **Media plane:** a per-agent SIP.js softphone registers with VoiceML and carries the real call audio.
-- **VoiceML resource plane:** the backend calls VoiceML’s Twilio-compatible REST API for recording resources and SIP-domain configuration.
+- **Browser RTC/media plane:** `VoiceMLRtcSoftphone` adapts the official VoiceML RTC `Device`/`Call` API. The SDK owns registration, signalling, WebRTC media/recovery, DTMF transport, and remote audio. The repository-owned custom SIP registration/media/Call-SID derivation/hold stack has been removed; `sip.js` 0.21.2 remains only the SDK’s exact peer dependency.
+- **Connector backend:** Express handles sealed agent sessions, short-lived RTC JWT minting/refresh, TURN credentials, Salesforce SCV/SCRT, VoiceML REST recordings/messages, callbacks and grants. It does **not** handle SIP signalling or WebRTC media.
 - **Salesforce control plane:** the backend signs SCRT requests with the org’s telephony-integration private key and creates/updates Voice Calls, recording locations, and transcript messages.
-- **State:** one sealed SQLite file holds what must survive a restart: agent sessions, grants, each agent's event log, queued Salesforce work and conversation correlation. None of it is kept only in memory.
+- **State:** one sealed SQLite file holds what must survive a restart: agent sessions, grants, each agent's event log, queued Salesforce work and conversation correlation. None of it is kept only in memory. The sealed server session holds the REST key, signing secret and access-key hash; its public return exposes none of them. Browser v2 storage is deliberately much smaller and contains no REST key, agent access key, signing material, RTC tokens, or TURN credentials.
 
 ### Messaging control plane
 
@@ -103,20 +104,16 @@ The connector keeps these identifiers separate and maps them explicitly:
 | Identifier | Owner | Used for |
 | --- | --- | --- |
 | Salesforce `voiceCallId` (`0LQ…`) | Salesforce | SCRT Voice Call updates |
-| SCV `vendorCallKey` (`scv-<uuid>`) | This connector | SCRT transcript/realtime-event paths and Salesforce `PhoneCall.callId` |
-| VoiceML Call SID (`CA` + 32 hex) | VoiceML | Recording resources and callback correlation |
-| SIP.js session ID | Browser SIP.js | Accept/decline/hangup, mute, hold, DTMF |
-| SIP Call-ID | SIP dialog | Direct-device Call SID derivation |
+| SCV `vendorCallKey` (`scv-<uuid>`) | This connector | SCRT transcript/realtime-event paths, Salesforce `PhoneCall.callId`, and outgoing `VendorCallKey` |
+| VoiceML Call SID (`CA` + 32 hex) | VoiceML | Actual `Call.parameters.CallSid`; recording resources and callback correlation |
+| Local adapter session ID (random UUID) | This connector | Only accept/decline/hangup, mute and DTMF controls; never a provider Call SID |
 | Recording SID (`RE` + 32 hex) | VoiceML | Recording metadata and playback grants |
+| RTC access token | Connector backend | Short-lived official-SDK authentication; returned with `no-store` and not persisted in browser v2 storage |
 | Agent session, event-stream, webhook, and playback-grant tokens | This connector | Scoped authentication for each independent flow |
 
-For direct OpenSIPS device calls, the browser derives the VoiceML Call SID using the platform’s own rule:
+Outgoing calls run the server-fixed TwiML application configured in the agent’s `VOICEML_AGENTS` entry. The adapter deliberately sends case-sensitive `To`, `From`, and `VendorCallKey` parameters. The application must consume those exact names; **`From` is not automatic caller ID** and must be applied explicitly by the VoiceML/TwiML workflow when it is the intended caller ID. The browser does not choose the application.
 
-```text
-CA + lowercase_hex(first_16_bytes(SHA256("opensips-call-record:" + SIP_Call_ID)))
-```
-
-That allows a recording or transcription callback to find the correct call even though the callback has no browser SIP.js session ID.
+The adapter captures the actual `Call.parameters.CallSid` after connect/ringing/accept. An outgoing SID may initially be `null`; the local adapter session ID still controls the call while the provider identifier is pending, and an `identified` event binds the real SID later. There is no browser-side SHA256, dialog-hash, or other local Call-SID derivation in the current architecture. Recording and callback correlation therefore depends on the real provider Call SID and must be validated against the live VoiceML/TwiML call path.
 
 <a id="what-is-implemented"></a>
 
@@ -126,36 +123,36 @@ That allows a recording or transcription callback to find the correct call even 
 
 - Official `VendorConnector` and `TelephonyConnector` initialization and DTOs.
 - Custom login, agent configuration, conservative capabilities, agent status, active-call DTOs, and logout.
-- Outbound click-to-dial and inbound INVITE handling.
-- Answer, decline, hangup, after-call work, and far-end termination handling.
+- Outbound click-to-dial through the official RTC `Device.connect()` and inbound `Device` `incoming` Call handling.
+- Answer, decline, hangup, after-call work, and far-end termination handling through the SDK `Call` API.
 - Duplicate-event suppression between Salesforce commands and provider events.
-- A second initial INVITE is rejected with `486 Busy Here` rather than creating a second Voice Call.
+- A second initial call is rejected with status `486` through the SDK rather than creating a second Voice Call.
 
-### Real WebRTC softphone
+### Official VoiceML RTC softphone
 
-- Individual SIP username/password registration per agent.
-- Registration keepalives, bounded reconnects, and stable per-tab Contact identity.
-- A registration health check: if the SIP registration stays lost beyond a short grace period, the softphone goes offline, Salesforce is told, and dialing is refused until it reconnects.
-- Microphone capture on dial/answer, not hidden-iframe initialization.
-- Mute/unmute through local audio-track control.
-- Hold/resume through SDP re-INVITE, with completion/rejection handling.
-- DTMF over RTP, with SIP INFO fallback.
-- Remote-audio attachment and speaker/microphone device hooks.
+- `@voicetel.com/voiceml-rtc` **0.4.0** supplies the `Device`/`Call` API; `sip.js` **0.21.2** is only its exact peer dependency.
+- The SDK owns registration, reconnects, WSS signalling, WebRTC media/recovery, DTMF transport, and remote-audio playback. Express is not a signalling or media proxy.
+- Short-lived RTC JWTs are minted/refreshed by the authenticated backend; the adapter handles `tokenWillExpire` with `Device.updateToken()`.
+- Microphone capture is deferred to dial/answer through per-call `rtcConstraints`, not hidden-iframe initialization. Microphone selection is remembered and applied per call.
+- Mute/unmute delegates to `Call.mute()`; speaker selection uses the SDK audio helpers, and the SDK owns remote audio.
+- **Hold/resume is not in SDK 0.4.0.** The connector sets `holdEnabled=false` and returns typed `CAN_NOT_TOGGLE_HOLD`/`CAN_NOT_RESUME_CALL` errors; it does not emulate hold with re-INVITEs.
+- DTMF allows only `0-9`, `*`, `#`, and lowercase `w`; `A-D` are removed. `sendDigits()` returns `void`, so delivery failures arrive on the Call `error` event rather than as a delivery promise result.
+- Opus-first ordering is preserved with `codecPreferences: ['opus', 'pcmu']`.
 
 ### Voice Call records and after-call work
 
-- SCRT Voice Call creation before outbound SIP dialing and on inbound INVITE.
+- SCRT Voice Call creation before outbound SDK connect and on inbound SDK `incoming` Call events.
 - Correct outbound/inbound initiation method, from/to participants, start/end time, active state, and agent interaction duration.
 - SCRT updates after normal completion, decline, far-end hangup, and outbound setup failure.
-- Hangup reasons use only the SDK's two values: a call the network fails before anyone answers (busy, no answer) ends with `error`, every other end with `ended`. Free-form SIP text is never published.
+- Hangup reasons use only the SDK's two values: a call the network fails before anyone answers (busy, no answer) ends with `error`, every other end with `ended`. Free-form provider text is never published.
 
 ### Recording
 
-- VoiceML recording start/pause/resume for call layers that support those live controls.
-- SIP-domain recording APIs for direct registered-device calls, which bypass FreeSWITCH.
-- Recording callback normalization and Voice Call `recordingLocation`/duration updates.
+- VoiceML recording start/pause/resume for call layers that support those live controls, using the actual Call SID captured from the SDK; an outgoing SID can initially be `null` and is never synthesized locally.
+- Optional SIP-domain recording REST helpers remain for separate administrative deployments. They are not part of browser RTC signalling and do not establish direct-device Call-SID derivation or prove live recording behavior.
+- Recording callback normalization and Voice Call `recordingLocation`/duration updates when the real provider Call SID can be correlated. Recording/callback correlation and live behavior still require VoiceML/TwiML validation.
 - Short-lived signed playback grants with expiry, logout revocation, and HTTP Range forwarding for seeking.
-- Playback URLs contain neither the tenant API key nor the agent session token.
+- Playback URLs contain neither the tenant API key, signing secret, RTC token, nor the agent session token.
 
 ### Transcription and event delivery
 
@@ -180,7 +177,7 @@ That allows a recording or transcription callback to find the correct call even 
 ### Durable state
 
 - Agent sessions, recording and media grants, each agent's event log, queued Salesforce work, message threads and Salesforce correlation are kept in one SQLite file (`STATE_DATABASE_PATH`).
-- Everything stored is sealed with AES-256-GCM under `STATE_ENCRYPTION_KEY`, including the tenant API key of every signed-in agent, transcript text and message bodies.
+- Everything stored is sealed with AES-256-GCM under `STATE_ENCRYPTION_KEY`, including each signed-in agent’s tenant REST API key, RTC signing secret, `accessKeySha256`, server-fixed signing/application configuration, transcript text and message bodies. Public session returns exclude the REST key, signing secret and access-key hash.
 - Each record expires on its own; a maintenance sweep removes what has expired.
 - A connector restart loses nothing that was acknowledged. Signed-in agents stay signed in, links keep working, queued work resumes, and each agent's stream is sent what arrived meanwhile.
 
@@ -199,7 +196,8 @@ Read these before deploying:
 
 - Transfer, ad hoc conference, supervisor listen/barge, MOS, HID controls, queue management, and WhatsApp/RCS are not implemented and are disabled in capabilities.
 - VoiceML signs outbound Message StatusCallbacks with the tenant API key, and the connector verifies that HMAC on every callback; do not disable signature verification in the connector. A live delivery-receipt pass against a real number is still part of the production checklist.
-- Direct registered-device calls bypass FreeSWITCH. Enable recording on the SIP domain; do not expect FreeSWITCH live recording/transcription controls to operate on those calls. Offline transcription for direct-device recordings remains to be implemented.
+- **Hold/resume is unsupported by the official RTC SDK 0.4.0.** It is disabled with `holdEnabled=false` and typed errors; do not enable or document it as a working call control.
+- Recording controls and callback correlation depend on the actual VoiceML/TwiML call path and the real Call SID. Optional SIP-domain recording REST helpers are not browser signalling and do not prove direct-device recording or transcription behavior; validate those workflows live.
 - The connector runs as a **single replica**. Its state is one SQLite file that one process opens at a time. A deployment that needs several replicas behind one address would need a networked database and a way to reach the replica holding an agent's stream; that is not implemented.
 - Failures are not reported back to Salesforce: work that keeps failing after its retries is logged and dropped, and a reply nobody can send within a day is forgotten.
 - Events reach the browser **at least once**. A callback VoiceML retried, or a stream interrupted as it was written, can repeat an event. The connector's handlers are idempotent where it controls that (a recording update, a message upsert), and a final transcript carries a stable message ID.
@@ -207,10 +205,12 @@ Read these before deploying:
 - `STATE_ENCRYPTION_KEY` cannot be changed in place. The connector refuses to start with a different key. To change it, move the state file aside, which signs every agent out and discards what was stored.
 - A lost state file costs what a restart used to: agents sign in again, and work that was queued is gone. Keep it on a persistent disk and back it up with the connector's configuration.
 - Expired sessions with their threads, expired grants and correlations, queued work past a day and upload files past `MEDIA_RETENTION_SECONDS` are swept every 10 minutes. A carrier media link for an MMS already sent is not revoked by logout; it expires on its own.
+- Use one connector tab per agent identity. Multiple Devices registered as the same identity can compete for inbound calls; the login `BroadcastChannel` does not provide call failover or preserve ownership across tabs.
 - Full call recovery after a browser reload is not complete. The agent's session survives a connector restart; the current instance returns valid active-call DTOs, and durable reconnection and replay require the live checklist and further work.
-- Per-agent SIP identity/activation-code creation is an administrative onboarding step, not yet automated in this repository.
-- TURN is not bundled. The default ICE list is public STUN from Google (five endpoints, `stun.l.google.com` through `stun4.l.google.com`) and Cloudflare (`stun.cloudflare.com:3478`). For agents on restrictive networks, configure Cloudflare TURN below: the connector generates short-lived credentials server-side and hands them only to signed-in sessions. A static TURN entry can also be supplied through `ICE_SERVERS` or entered on the login form.
-- Salesforce scratch-org validation and live Voice Call recording/transcript rendering require access to an actual org and have not been run by `npm test`.
+- Administrative creation of server-only `VOICEML_AGENTS` entries, per-agent RTC identities, distinct signing keys, high-entropy access keys/hashes, TwiML applications, and callbacks is an onboarding step, not yet automated in this repository.
+- Agent-configuration removal or rotation blocks subsequent RTC token mints; it does **not** revoke an already-issued JWT or active call. When immediate invalidation is required, revoke the signing key at VoiceML and end active calls rather than relying on the connector's reauthentication check.
+- TURN is not bundled. The official SDK’s re-exported default ICE list has exactly two STUN entries: Google `stun:stun.l.google.com:19302` and Cloudflare `stun:stun.cloudflare.com:3478`. `ICE_SERVERS` supplements them. For agents on restrictive networks, configure Cloudflare TURN below: the connector generates short-lived credentials server-side and hands them only to signed-in sessions. Refreshed lists are passed per call through `rtcConfiguration`; there is no login-form ICE/TURN field.
+- Salesforce scratch-org validation, live VoiceML/TwiML parameter and caller-ID behavior, Call SID/callback correlation, and live Voice Call recording/transcript rendering require access to actual services and have not been run by `npm test`.
 
 <a id="requirements"></a>
 
@@ -222,13 +222,15 @@ Read these before deploying:
 - A persistent local disk for the state file and for uploaded media.
 - HTTPS in every Salesforce deployment. HTTP is only for local development.
 - A stable public connector origin, for example `https://salesforce-connector.example.com`.
-- Outbound access to VoiceML REST, VoiceML SIP WSS, and Salesforce SCRT.
+- Outbound access from the connector host to VoiceML REST and Salesforce SCRT; outbound access from agent browsers to the official SDK’s VoiceML WSS, HTTPS EndpointEvents, STUN/TURN, and WebRTC media endpoints.
 
 ### VoiceML
 
-- VoiceML account SID and tenant API key.
-- One distinct, revocable SIP username/password **per agent**.
-- A VoiceML SIP domain, normally `<tenant-label>.vml.voice.tel`, with each agent’s credential mapped through **Auth/Registrations**.
+- VoiceML account SID and tenant REST API key. The REST key is entered at login, validated/used by the backend, cleared from the form, and not persisted in browser storage.
+- Required server-side `VOICEML_AGENTS` JSON, keyed by identity. Every entry contains `accountSid` (`AC…`), `signingKeySid` (`SK…`), `signingKeySecret`, `outgoingApplicationSid` (`AP…`), and `accessKeySha256` (64 hex). Signing keys and access-key hashes must be distinct per identity.
+- A separate high-entropy random `agentAccessKey` for each agent, generated with `openssl rand -hex 32`. Give the raw key only to that agent; store only its SHA-256 hash in `VOICEML_AGENTS` (`printf '%s' '<random-key>' | sha256sum`). The server hashes the supplied key and timing-safe compares it, and also requires the account/identity/server-side key/application binding to match. Unique SK keys alone are not the impersonation boundary.
+- A server-fixed outgoing TwiML application that deliberately handles case-sensitive `To`, `From`, and `VendorCallKey`; `From` must be explicitly applied if it is the intended caller ID. The login does not ask for the signing-key SID, signing-key secret, or outgoing application SID. The signing secret is never sent to the browser; the server-fixed SID and application appear inside the signed JWT where the SDK requires them.
+- `VOICEML_TOKEN_TTL_SECONDS` (default `3600`, minimum `120`, maximum `86400`) and HTTPS VoiceML base URLs allowed by `VOICEML_ALLOWED_BASE_URLS`.
 - Real E.164 numbers for testing. Use the platform’s dedicated test inventory; never invent 555-style destinations or use customer numbers.
 
 ### Salesforce
@@ -269,9 +271,16 @@ openssl rand -base64 48
 
 # Independent secret that seals the state database.
 openssl rand -base64 32
+
+# For each agent, generate a high-entropy raw access key.
+# Give the raw key only to that agent; never put it in VOICEML_AGENTS.
+openssl rand -hex 32
+
+# Store only the raw key's SHA-256 hash as accessKeySha256.
+printf '%s' '<random-key>' | sha256sum
 ```
 
-Keep `.secrets/` outside source control and do not reuse the production key or recording secret in development. For a stronger deployment, store these in your secret manager rather than a home-directory file.
+Keep `.secrets/` outside source control and do not reuse the production key or recording secret in development. For a stronger deployment, store these in your secret manager rather than a home-directory file. `VOICEML_AGENTS` is server-only configuration: it contains the signing secret and the access-key hash, not the raw agent access key. Avoid putting raw access keys in shell history, logs, or browser storage.
 
 ### 3. Edit `.env`
 
@@ -287,6 +296,12 @@ SCV_ALLOWED_ORG_IDS=00D000000000000AAA
 SCV_PROVIDER_NAME=voiceml
 
 VOICEML_ALLOWED_BASE_URLS=https://voiceml.voicetel.com
+# Required for agent sign-in. Replace every illustrative value; add each identity
+# with a distinct signingKeySid and its own accessKeySha256. Never store the raw
+# agent access key here. This JSON and its signing secret are server-only.
+VOICEML_AGENTS='{"agent_1":{"accountSid":"AC<32-hex-digits>","signingKeySid":"SK<32-hex-digits>","signingKeySecret":"replace-with-agent-1-signing-secret","outgoingApplicationSid":"AP<32-hex-digits>","accessKeySha256":"<64-hex-digits>"}}'
+VOICEML_TOKEN_TTL_SECONDS=3600
+SOFTPHONE_WSS_ORIGINS=
 RECORDING_LINK_SECRET=paste-the-openssl-random-value-here
 RECORDING_LINK_TTL_SECONDS=300
 SESSION_TTL_SECONDS=28800
@@ -299,6 +314,8 @@ SCV_ALLOW_INSECURE_DEV=false
 
 `PUBLIC_BASE_URL` must be the exact HTTPS origin Salesforce and VoiceML can reach. It affects callback signature validation and recording URLs; do not leave it as an internal address in production.
 
+For each `VOICEML_AGENTS` entry, the raw random key given to the agent must hash to that entry’s `accessKeySha256`; the illustrative hash above is not a credential. The server looks up `identity`, requires the entered `accountSid` to match the entry, SHA-256 hashes `agentAccessKey`, and timing-safe compares the digest. The same entry fixes the signing key and outgoing TwiML application. Token minting rechecks the current binding: removing the entry or rotating its account, signing key/secret, application, or access-key hash causes reauthentication after the updated configuration is loaded.
+
 ### 4. Start the connector
 
 ```bash
@@ -310,32 +327,37 @@ This starts:
 - Express on `http://127.0.0.1:3030` (API);
 - Vite on `http://127.0.0.1:8080` (browser connector, proxying `/api` to Express).
 
-Open `http://127.0.0.1:8080` for standalone development. The standalone buttons call the same adapter methods that Salesforce uses. A standalone tab has no Salesforce contact center, so SCRT Voice Call records are skipped there. Open `http://127.0.0.1:8080/messages` for SMS/MMS conversations, uploads, delivery status, and callback configuration.
+Open `http://127.0.0.1:8080` for standalone development. The standalone buttons call the same adapter methods that Salesforce uses. A standalone tab has no Salesforce contact center, so SCRT Voice Call records are skipped there. Use **Sign out** before switching agents or renewing a session. Open `http://127.0.0.1:8080/messages` for SMS/MMS conversations, uploads, delivery status, and callback configuration.
 
 For Salesforce, put both services behind one HTTPS origin and set that origin in `ConversationVendorInfo`. `npm run build && npm start` serves the built client and API together from Express, so no separate Vite process is needed.
 
 ### 5. Sign in
 
-The login page has two credential groups. They are different secrets and must not be interchanged.
+The login page has exactly six fields. The REST credential and the agent access key are different secrets and must not be interchanged.
 
 | Field | What to enter | Storage behavior |
 | --- | --- | --- |
-| Account SID | VoiceML `AC…` tenant SID | Shown to the agent; not secret |
-| API key | Tenant VoiceML REST key | Validated by the backend and held only in the expiring server-side session, sealed in the state database |
-| API base URL | Normally `https://voiceml.voicetel.com` | Must match `VOICEML_ALLOWED_BASE_URLS` |
-| SIP username | Agent’s individual SIP credential username | Tab-scoped softphone configuration |
-| SIP password | Agent’s individual SIP credential password | Tab-scoped; never substitute the REST API key |
-| SIP domain | Example: `your-tenant.vml.voice.tel` | Used for AOR, registrar, and destination URIs |
-| Secure WebSocket URL | Example: `wss://your-tenant.vml.voice.tel:8443` | Must be `wss://`, not `ws://` |
-| ICE / TURN servers | Optional JSON array, for example `[{"urls":"turn:turn.example.com:3478","username":"…","credential":"…"}]` | Tab-scoped softphone configuration |
-| Caller ID | Agent’s authorized E.164 caller ID | Used for outbound call identity and SCRT agent contact |
+| `accountSid` | VoiceML `AC…` tenant SID | Public account state; must match the identity’s server-side `VOICEML_AGENTS` entry and the account allowlist |
+| `apiKey` | Tenant VoiceML **REST** API key | Validated and used by the backend; held in the sealed server-side session, cleared from the form, and never persisted in browser storage |
+| `baseUrl` | Normally `https://voiceml.voicetel.com` | Must match `VOICEML_ALLOWED_BASE_URLS`; public session state |
+| `identity` | Agent’s unique RTC identity (`1–121` letters, digits or underscores) | Must be a key in the required server-side `VOICEML_AGENTS` object; public session state |
+| `agentAccessKey` | The agent’s high-entropy random access key, generated with `openssl rand -hex 32` | The server SHA-256 hashes it and timing-safe compares it with `accessKeySha256`; cleared from the form and never persisted in browser storage. Give the raw key only to the agent; store only its hash |
+| `callerId` | Agent’s authorized E.164 caller ID | Public tab-scoped call configuration; sent as outgoing `From`, but is not automatic caller ID until the server-fixed TwiML application applies it |
+
+The login does not ask for `signingKeySid`, `signingKeySecret`, or `outgoingApplicationSid`. The signing secret is never sent to the browser; the signing-key SID and outgoing application are fixed server-side and appear inside the signed JWT where the SDK requires them. Those values occur only in the server’s `VOICEML_AGENTS` configuration and sealed session/token flow; the outgoing application is therefore server-fixed. `VOICEML_TOKEN_TTL_SECONDS` defaults to `3600`, must be at least `120` seconds, and is capped at `86400`. Refresh lead follows each token’s actual expiry, and transient refresh failures use bounded exponential backoff.
+
+A replacement `LOGIN_COMPLETE` message is rejected whenever a connector session, pending start, Device or active call already exists. Sign out before signing in again; this preserves Voice Call ownership and the existing callback stream. A first login is transactional: API session, browser storage and event stream change only after the candidate Device registers, and a failed start or commit rolls back without disturbing the previous session. Standalone login registers in place and redirects only after success. Incoming calls are rejected until the outer transaction activates the candidate, and registration-time token errors (including asynchronous `updateToken()` errors) abort it. An iframe login waits up to 60 seconds for a request-ID-matched `LOGIN_RESULT` acknowledgement and never saves or reports success itself; a second message received while login is pending receives an explicit failure response, and a missing acknowledgement re-enables the form with an outcome-unknown warning. Logout starts Device stop and server revocation without awaiting either, clears local API/storage/agent authority immediately, and bounds their combined wait to 10 seconds so a stalled operation cannot block later authentication. Permanent Device authentication errors cancel and latch pending token retry backoff.
 
 After login:
 
-- the API key and SIP password are cleared from the form;
-- the connector registers the softphone without requesting the microphone;
+- the backend validates the REST credential and agent access key, then creates a sealed server-side session containing the REST key, signing secret and `accessKeySha256` (plus the server-fixed signing/application configuration). `SessionStore`’s public return never exposes the REST key, signing secret or access-key hash;
+- the REST API key and agent access key are cleared from the form. Neither they nor signing material, RTC tokens or TURN credentials are saved in browser storage;
+- the browser requests short-lived RTC tokens from `POST /api/voiceml/token` with bearer+CSRF authentication; the response is `Cache-Control: no-store` JSON containing `{token,expiresAt,identity,iceServers}`. API responses use `no-store` as well;
+- token minting rechecks the current `VOICEML_AGENTS` binding. Removing the entry or rotating its account, signing key/secret, application or access-key hash requires reauthentication after the updated configuration is loaded;
+- the official SDK registers the `Device` without requesting the microphone, and refreshes the token when `tokenWillExpire` fires;
 - a VoiceML callback URL is displayed for recording/transcription configuration;
-- microphone permission is requested only when a call is dialed or answered.
+- microphone permission is requested only when a call is dialed or answered, using per-call `rtcConstraints`;
+- browser storage v2 keeps only expiring connector session handles and public call configuration (account/base URL, expiry, event/webhook URLs, identity and caller ID). Legacy v1 credential storage is removed on load.
 
 <a id="configure-the-connector"></a>
 
@@ -350,7 +372,7 @@ All settings are environment variables. `.env` is loaded only by `server/index.j
 | `PUBLIC_BASE_URL` | `http://127.0.0.1:3030` | **Set in production.** Public HTTPS origin used in callbacks and recording URLs |
 | `DIST_DIRECTORY` | `dist` | Built browser assets served by Express |
 | `TRUST_PROXY` | unset | Reverse-proxy hop count (`1`), address/CIDR list, or `true` (trust every proxy; only when the connector is unreachable except through the proxy), so sign-in limits see the real client address. Unset, the proxy's own address is used |
-| `SOFTPHONE_WSS_ORIGINS` | empty | Comma-separated `wss://` origins the softphone may connect to, written into the page's Content-Security-Policy. Empty allows any `wss:` origin |
+| `SOFTPHONE_WSS_ORIGINS` | empty | Comma-separated `wss://` origins the official RTC SDK may connect to, written into the page's Content-Security-Policy. Empty allows any `wss:` origin; restrict it in production |
 | `SCV_PRIVATE_KEY` | — | Inline RSA private key alternative; prefer a file/secret mount |
 | `SCV_PRIVATE_KEY_FILE` | — | **Required for SCRT.** Path to the RSA private key |
 | `SCV_ALLOWED_ORG_IDS` | empty | Comma-separated Salesforce org allowlist. **SCRT calls are refused (`503 SCRT_NOT_CONFIGURED`) until this or `SCV_ORG_ID` is set** |
@@ -358,6 +380,8 @@ All settings are environment variables. `.env` is loaded only by `server/index.j
 | `SCV_PROVIDER_NAME` | `voiceml` | `Telephony-Provider-Name` header on SCRT calls |
 | `VOICEML_ALLOWED_BASE_URLS` | `https://voiceml.voicetel.com` | Comma-separated allowlist of VoiceML HTTPS origins |
 | `VOICEML_ALLOWED_ACCOUNT_SIDS` | empty | VoiceML accounts allowed to sign in. Empty allows any account that can reach the allowed hosts; set it in production |
+| `VOICEML_AGENTS` | — | **Required for agent sign-in.** Server-only JSON object keyed by identity. Each value requires `accountSid` (`AC…`), `signingKeySid` (`SK…`), `signingKeySecret`, `outgoingApplicationSid` (`AP…`), and `accessKeySha256` (64 hex). Signing keys and access-key hashes must be distinct per identity. The server verifies the account and a SHA-256/timing-safe agent-access-key check, and fixes the signing key/application server-side; raw agent access keys are never stored here |
+| `VOICEML_TOKEN_TTL_SECONDS` | `3600` | Short-lived RTC JWT lifetime in seconds; minimum `120`, maximum `86400` (24 hours). Refresh lead follows actual expiry, and transient failures use bounded backoff through the authenticated token endpoint |
 | `RECORDING_LINK_SECRET` | — | **Required for recording playback.** Independent random secret of at least 32 characters; the example value is refused at startup |
 | `RECORDING_LINK_TTL_SECONDS` | `300` | Playback grant lifetime in seconds |
 | `MEDIA_STORAGE_DIR` | `data/media` | Local MMS upload directory, created `0700`; files `0600` |
@@ -366,16 +390,18 @@ All settings are environment variables. `.env` is loaded only by `server/index.j
 | `MEDIA_RETENTION_SECONDS` | `604800` | Upload files older than this are deleted once their links have expired (7 days) |
 | `MESSAGE_SYNC_MAX_PAGES` | `20` | Pages of message history one sync request may walk |
 | `STATE_DATABASE_PATH` | `data/connector.sqlite` | **Required for operation.** One SQLite file holding agent sessions, grants, each agent's event log, queued Salesforce work and correlations across restarts. Keep it on a persistent disk; one connector process opens it at a time. Created `0600` inside a `0700` directory |
-| `STATE_ENCRYPTION_KEY` | — | **Required.** Seals everything the state database holds, the tenant API key of every signed-in agent included. Independent random value of at least 32 characters (`openssl rand -base64 32`); the example value is refused at startup. With a different key the connector refuses to start until the state file is moved aside |
+| `STATE_ENCRYPTION_KEY` | — | **Required.** Seals everything the state database holds, including each signed-in agent’s tenant REST API key, RTC signing secret and `accessKeySha256`. Independent random value of at least 32 characters (`openssl rand -base64 32`); the example value is refused at startup. With a different key the connector refuses to start until the state file is moved aside |
 | `MAINTENANCE_INTERVAL_MS` | `600000` | How often expired sessions, grants, correlations, queued work and upload files are deleted (10 minutes). Reads already ignore expired records, so nothing depends on when this runs |
-| `ICE_SERVERS` | Google and Cloudflare public STUN | JSON array of additional ICE servers for the softphone (for example a static TURN entry), supplementing rather than replacing the default STUN servers. Configuration is never served publicly: ICE servers, TURN credentials included, are returned only with a signed-in session |
+| `ICE_SERVERS` | SDK defaults: Google `stun:stun.l.google.com:19302` and Cloudflare `stun:stun.cloudflare.com:3478` | JSON array of additional ICE servers (for example a static TURN entry), supplementing rather than replacing the two defaults re-exported from `@voicetel.com/voiceml-rtc`. ICE servers, TURN credentials included, are returned only with a signed-in session or RTC token response, never publicly |
 | `TURN_CLOUDFLARE_KEY_ID` / `TURN_CLOUDFLARE_API_TOKEN` | unset | Cloudflare TURN key. When both are set, the connector generates short-lived Cloudflare TURN credentials server-side |
-| `TURN_CREDENTIAL_TTL_SECONDS` | `3600` | Lifetime requested for generated TURN credentials; cached server-side until shortly before expiry and refreshed in the browser before each call setup, so an agent session (8 hours by default) never dials with expired credentials. A provider that fails is skipped (STUN still works) and retried after a backoff |
+| `TURN_CREDENTIAL_TTL_SECONDS` | `3600` | Lifetime requested for generated TURN credentials; cached server-side until shortly before expiry. The browser refreshes authenticated ICE configuration and the adapter passes the current list per call through `rtcConfiguration` on dial/accept, so an agent session (8 hours by default) does not rely on login-time credentials. A provider that fails is skipped (STUN still works) and retried after a backoff |
 | `SESSION_TTL_SECONDS` | `28800` | Agent session lifetime (8 hours) |
 | `SESSION_MAX_ACTIVE` | `1000` | Live agent sessions allowed at once |
 | `SESSION_RATE_LIMIT_PER_MINUTE` | `30` | Sign-in attempts allowed per client address per minute |
 | `REQUEST_TIMEOUT_MS` | `12000` | VoiceML/SCRT upstream timeout |
 | `SCV_ALLOW_INSECURE_DEV` | `false` | Allows loopback HTTP SCRT only for local emulation. Never enable in production |
+
+The page CSP allows `data:` in `media-src` for SDK-generated sounds. Its `connect-src` includes the connector origin, configured VoiceML HTTPS origins from `VOICEML_ALLOWED_BASE_URLS` (including EndpointEvents origins), and the WSS origins in `SOFTPHONE_WSS_ORIGINS` (or `wss:` when that setting is empty).
 
 ### Salesforce BYO CCaaS messaging variables
 
@@ -406,31 +432,29 @@ Leave `SFDC_MESSAGING_ENABLED=false` until all required values are configured.
 
 Security notes:
 
-- Do not put VoiceML API keys, SIP passwords, or the SCRT private key in Vite variables, static resources, SFDX metadata, or the browser bundle.
+- Do not put VoiceML REST API keys, raw agent access keys, RTC signing secrets, RTC tokens, TURN credentials, or the SCRT private key in Vite variables, static resources, SFDX metadata, browser storage, or the browser bundle. `VOICEML_AGENTS` is server-only configuration and contains the signing secret and access-key hash; never put the raw agent access key in it.
+- Generate each agent access key with `openssl rand -hex 32`, give the raw value only to that agent, and store only `printf '%s' '<random-key>' | sha256sum` output as `accessKeySha256`. Do not use a human password or reuse a key between agents.
 - Rotate `RECORDING_LINK_SECRET` independently of tenant credentials. Rotation invalidates outstanding playback links, which is normally desirable during an incident.
-- Protect the state file and `STATE_ENCRYPTION_KEY` together. The file holds sealed copies of tenant API keys, transcript text and message bodies; it is useless without the key, and the key should live in your secret manager, not in a shell history or a repository. Include the file in backups: without it a restore signs every agent out and loses queued work.
+- Protect the state file and `STATE_ENCRYPTION_KEY` together. The file holds sealed copies of tenant API keys, RTC signing secrets, access-key hashes, transcript text and message bodies; it is useless without the key, and the key should live in your secret manager, not in a shell history or a repository. Include the file in backups: without it a restore signs every agent out and loses queued work.
 - Set `SCV_ALLOWED_ORG_IDS` (or `SCV_ORG_ID`) even in a single-tenant deployment; SCRT stays off without one. The private key alone is not an authorization boundary for arbitrary orgs. Each agent session may update and transcribe only the Voice Calls it created, and an update may carry only the fields the connector sends (`isActiveCall`, `endTime`, `agentInteractionDuration`, `recordingLocation`, `totalRecordingDuration`).
-- Know who can sign in. Anyone holding a VoiceML API key for an account that can reach the allowed hosts can create a session. Set `VOICEML_ALLOWED_ACCOUNT_SIDS` to the accounts that belong to this deployment, and `SCV_SCRT_BASE_URL`, `SCV_ORG_ID` and `SCV_CALL_CENTER_NAME` so the server fixes where the SCV key is used.
-- ICE servers, including any TURN credentials, are delivered only to a browser with a signed-in agent session; configuration is never served publicly. Use time-limited TURN credentials or restrict the TURN server by network policy, because a signed-in agent's browser necessarily holds them.
+- Know who can sign in. A valid REST credential is not sufficient: the identity must exist in `VOICEML_AGENTS`, the account must match, and the supplied agent access key must SHA-256/timing-safe match that entry’s hash. The server also binds the identity to its account, signing key and outgoing application. Distinct SK keys are required, but the actual impersonation boundary is this access-key check plus the server-side binding. Set `VOICEML_ALLOWED_ACCOUNT_SIDS`, `SCV_SCRT_BASE_URL`, `SCV_ORG_ID` and `SCV_CALL_CENTER_NAME` appropriately.
+- RTC token minting rechecks the current `VOICEML_AGENTS` entry. Removing it or changing the account, signing key/secret, outgoing application or access-key hash causes reauthentication after the updated configuration is loaded; do not treat an existing session as authority to keep minting tokens.
+- ICE servers, including any TURN credentials, are delivered only to a browser with a signed-in agent session or RTC token response; configuration is never served publicly. Use time-limited TURN credentials or restrict the TURN server by network policy, because a signed-in agent's browser necessarily holds them. They are not persisted in browser v2 storage.
+- `POST /api/voiceml/token` requires bearer+CSRF and returns `Cache-Control: no-store` JSON `{token,expiresAt,identity,iceServers}`. All `/api` responses use `no-store`; do not log or persist RTC tokens, REST keys, agent access keys or signing material.
 - Configuration and source files are never served over HTTP: there is no public configuration endpoint, static serving only returns built browser assets, paths that look like configuration/source/manifests are refused, and a `DIST_DIRECTORY` containing configuration or source files makes the connector refuse to start.
 
 <a id="provision-voiceml-and-each-agent"></a>
 
 ## 🔑 Provision VoiceML and each agent
 
-Repeat this for every Salesforce agent; do not register multiple agents with the same SIP AOR.
+Repeat this for every Salesforce agent; do not share an RTC identity, signing key, or raw agent access key between agents.
 
-1. **Create the agent’s SIP credential.** Use a unique username and a revocable password.
-2. **Map it through Auth/Registrations.** A base credential-list mapping alone is not the registration association.
-3. **Confirm the SIP domain and WSS endpoint.** Existing VoiceML browser clients use:
-   - AOR: `sip:<username>@<tenant-label>.vml.voice.tel`
-   - Registrar: `sip:<tenant-label>.vml.voice.tel`
-   - WSS: `wss://<tenant-label>.vml.voice.tel:8443`
-4. **Assign an authorized caller ID.** Use an account-owned or verified E.164 number.
-5. **Issue the tenant REST credential server-side.** VoiceML uses `Authorization: Basic base64(AccountSid:ApiKey)`. Tenant source-CIDR policy must permit the connector host’s stable egress IP.
-6. **Choose the recording model for the call path:**
-   - FreeSWITCH/REST/TwiML-owned call: live recording/transcription controls may be used.
-   - Direct registered-device call: enable SIP-domain recording; the call does not pass through FreeSWITCH.
+1. **Create the server-only `VOICEML_AGENTS` entry.** Key the JSON object by an identity of 1–121 ASCII letters, digits or underscores. Each value must contain `accountSid` (`AC…`), `signingKeySid` (`SK…`), `signingKeySecret`, `outgoingApplicationSid` (`AP…`), and `accessKeySha256` (64 hex). Use a distinct signing key per identity. Generate a separate raw access key with `openssl rand -hex 32`, give it only to that agent, and store only its hash using `printf '%s' '<random-key>' | sha256sum`. The server looks up the identity, requires the account to match, hashes the supplied key with SHA-256, and timing-safe compares it with the stored hash. Unique SK keys are required, but the actual boundary is this access-key check plus the server-side identity/account/key/application binding.
+2. **Issue the REST credential and the six login values.** VoiceML uses `Authorization: Basic base64(AccountSid:ApiKey)`; tenant source-CIDR policy must permit the connector host’s stable egress IP. Give the agent exactly `accountSid`, REST `apiKey`, `baseUrl`, `identity`, `agentAccessKey`, and `callerId`. The REST key is validated/used by the backend and cleared after login; the raw agent access key is also cleared. Neither is persisted in browser storage. Signing material and the outgoing application are never login fields.
+3. **Configure the server-fixed outgoing TwiML application.** Set the entry’s `outgoingApplicationSid` to the `AP…` application run by the RTC token; the browser cannot choose it. The application must deliberately use the case-sensitive `To`, `From`, and `VendorCallKey` parameters supplied by `Device.connect()`. **`From` is not automatic caller ID**; apply it explicitly in the application/workflow when it is the intended caller ID.
+4. **Assign an authorized caller ID.** Use an account-owned or verified E.164 number and verify the application’s actual caller-ID behavior with a real test call.
+5. **Set token, rotation, and network policy.** `VOICEML_TOKEN_TTL_SECONDS` defaults to `3600`, minimum `120`, and maximum `86400`. Token minting rechecks the current `VOICEML_AGENTS` binding; removing the entry or rotating its account, signing key/secret, application, or access-key hash causes reauthentication after the updated configuration is loaded. Allow the official SDK’s WSS and configured VoiceML HTTPS EndpointEvents origins through CSP/network policy. The SDK’s two default STUN entries are re-exported from the package; configure TURN server-side and let the adapter pass refreshed ICE lists per call via `rtcConfiguration`.
+6. **Choose and validate the recording model for the actual call path.** FreeSWITCH/REST/TwiML-owned calls may support live recording/transcription controls. Optional SIP-domain recording REST helpers remain available for separate administrative deployments, but are not browser signalling and do not provide Call-SID derivation. Recording/callback correlation and live behavior require VoiceML/TwiML validation.
 7. **Configure the agent’s callback URL** as described below.
 
 <a id="use-the-connector-in-salesforce"></a>
@@ -440,36 +464,36 @@ Repeat this for every Salesforce agent; do not register multiple agents with the
 ### Sign in and availability
 
 1. Open the VoiceML contact-center softphone in Salesforce.
-2. Complete the VoiceML login if prompted.
-3. Wait for the softphone to report that it is registered.
+2. Complete the six-field VoiceML login if prompted: `accountSid`, REST `apiKey`, `baseUrl`, `identity`, `agentAccessKey`, and `callerId`. Signing material and the outgoing application come only from the server’s `VOICEML_AGENTS` entry.
+3. Wait for the official SDK `Device` to report that it is registered.
 4. Set the Salesforce presence status to the intended available state.
 
-The connector reports only the features it actually implements. Unsupported transfer/conference/supervisor controls are not advertised as working.
+The connector reports only the features it actually implements. Unsupported transfer/conference/supervisor controls are not advertised as working. Hold/resume is also disabled because SDK 0.4.0 does not provide it.
 
 ### Outbound call
 
 1. Open a Contact, Lead, Account, or phone-enabled record and click its number, or use the embedded dialpad.
 2. Use a complete E.164 destination. If the record provides a separate prefix, the connector applies it before validating.
-3. The connector creates the SCRT Voice Call first, then starts the SIP INVITE.
-4. Answer the real callee and verify audio in both directions.
+3. The connector creates the SCRT Voice Call first, then calls the official SDK’s `Device.connect()`. The token runs the server-fixed TwiML application with case-sensitive `To`, `From`, and `VendorCallKey`; the application must explicitly apply `From` if it is the intended caller ID.
+4. Answer the real callee and verify audio in both directions. The adapter captures the actual `Call.parameters.CallSid` when available; an outgoing SID may initially be `null`.
 5. During the call:
-   - **Mute/Unmute** disables/enables the agent’s outbound audio track.
-   - **Hold** sends a hold re-INVITE and suppresses local audio; **Resume** renegotiates and restores it.
-   - **Dialpad** sends DTMF through the active call.
-   - **Hang up** terminates the SIP dialog and completes the Voice Call.
+   - **Mute/Unmute** delegates to `Call.mute()` and disables/enables the agent’s outbound audio track.
+   - **Hold/Resume** is unavailable: `holdEnabled=false` and the typed `CAN_NOT_TOGGLE_HOLD`/`CAN_NOT_RESUME_CALL` errors are intentional, not a working re-INVITE control.
+   - **Dialpad** sends only `0-9`, `*`, `#`, and lowercase `w`; `A-D` are rejected. Delivery failures arrive on the Call `error` event because `sendDigits()` returns `void`.
+   - **Hang up** uses the SDK Call disconnect/reject operation and completes the Voice Call.
 6. Finish after-call work in Salesforce.
 
-A second initial call while one is active is refused rather than silently merging.
+A second initial call while one is active is refused with status `486` rather than silently merging.
 
 ### Inbound call
 
-1. An inbound INVITE creates a ringing Voice Call with the derived VoiceML Call SID.
-2. Choose **Answer** to accept media or **Decline** to reject the INVITE.
+1. An official SDK `incoming` Call creates a ringing Voice Call using its actual provider parameters, including `Call.parameters.CallSid` when supplied; no local Call-SID derivation occurs.
+2. Choose **Answer** to call `Call.accept()` and accept media, or **Decline** to call `Call.reject()`.
 3. Far-end hangup also completes the Salesforce record and starts after-call work.
 
 ### Recording playback and transcripts
 
-- Recording events update the Voice Call’s recording location and duration.
+- Recording events update the Voice Call’s recording location and duration when they can be correlated using the real provider Call SID. Recording/callback correlation and live behavior still require VoiceML/TwiML validation.
 - When Salesforce requests playback, the connector issues a short-lived signed URL. Seek operations are forwarded to VoiceML as HTTP Range requests.
 - A `403` response after the grant expires is expected; replaying from the Voice Call should request a new link.
 - Final utterances appear once per track. Partial events are sent through the realtime-event channel rather than inserted as duplicate final messages.
@@ -492,7 +516,7 @@ Use it on the VoiceML application or TwiML workflow that owns the agent’s call
 - `<Dial>` recording: `recordingStatusCallback`
 - REST recording creation: `RecordingStatusCallback`
 
-Example TwiML shape (replace the callback with the agent’s actual value and use a real test destination):
+The outgoing application is fixed by the agent’s server-side `VOICEML_AGENTS` entry. Its TwiML/workflow must deliberately read the case-sensitive `To`, `From`, and `VendorCallKey` parameters and explicitly apply `From` when it is the intended caller ID; `From` is not automatic caller ID. The following is a callback-placement schematic, not a copy-paste caller-ID configuration—use VoiceML’s supported parameter syntax and a real test destination:
 
 ```xml
 <Response>
@@ -504,20 +528,21 @@ Example TwiML shape (replace the callback with the agent’s actual value and us
   <Dial
     record="record-from-answer-dual"
     recordingStatusCallback="https://salesforce-connector.example.com/api/public/voiceml/events/REPLACE_WITH_AGENT_WEBHOOK_ID">
-    <Number>+16315550100</Number>
+    <!-- Map the destination and caller ID from To and From deliberately. -->
+    <Number>REPLACE_WITH_TO_PARAMETER</Number>
   </Dial>
 </Response>
 ```
 
 The callback’s exact external URL matters. VoiceML’s signature covers that URL plus the sorted form parameters. If a reverse proxy changes the public host, scheme, or path, callback verification will fail.
 
-### Direct-device recording
+### Optional SIP-domain recording REST helpers
 
-For a direct registered-device call, configure recording on the SIP domain rather than relying on the FreeSWITCH live-call controls. The connector exposes authenticated GET/POST helpers:
+Authenticated GET/POST helpers remain available for separately administered SIP-domain recording deployments:
 
 ```text
-GET  /api/voiceml/sip-domains/{DomainSid}/recording
-POST /api/voiceml/sip-domains/{DomainSid}/recording
+GET  /api/voiceml/sip-domains/{domainSid}/recording
+POST /api/voiceml/sip-domains/{domainSid}/recording
 ```
 
 Example update using the current agent session:
@@ -531,7 +556,7 @@ curl -X POST \
   -d '{"mode":"record-from-answer-dual","trim":"trim-silence"}'
 ```
 
-For two-track recording, `record-from-answer-dual` is the appropriate starting point. Recording finalization still depends on the VoiceML/OpenSIPS call-record path and a correctly configured callback. Offline transcription of those recordings is a separate remaining milestone.
+These helpers are **not** browser RTC signalling and do not establish direct-device Call-SID derivation or correlation for the current SDK call. `record-from-answer-dual` is only a starting point where that separate VoiceML feature supports two-track recording. Recording finalization, callback correlation, transcription, and other live behavior must be validated against the actual VoiceML/TwiML call path; offline transcription remains a separate milestone if required.
 
 <a id="configure-sms-and-mms"></a>
 
@@ -692,10 +717,11 @@ The project uses `sourceApiVersion=64.0`. Use a version supported by the org and
 ### 5. Configure browser/network access
 
 - Add the connector HTTPS origin to relevant CSP Trusted Sites/remote-site configuration.
-- Allow VoiceML SIP WSS and REST/callback traffic through the network firewall.
-- Allow microphone access in the browser and in Salesforce’s iframe delegation. The Express permissions policy alone is insufficient.
+- Allow the official RTC SDK’s WSS signalling, WebRTC media, STUN/TURN, VoiceML REST/callback traffic, and configured HTTPS EndpointEvents origins through the network firewall. Express does not carry SIP signalling or WebRTC media.
+- Keep `data:` in `media-src` for SDK sounds, the VoiceML HTTPS origins in `VOICEML_ALLOWED_BASE_URLS` in `connect-src`, and restrict WSS with `SOFTPHONE_WSS_ORIGINS` rather than leaving the production default `wss:` broad.
+- Allow microphone access in the browser and in Salesforce’s iframe delegation. The Express permissions policy alone is insufficient. Microphone selection is deferred to per-call `rtcConstraints`, avoiding hidden-iframe initialization prompts; the SDK owns remote audio.
 - Do not broaden or patch the official connector SDK’s Salesforce origin checks.
-- If agents need TURN, configure Cloudflare TURN above, deploy your own relay, or enter a static ICE entry in the login form's **ICE / TURN servers** field.
+- If agents need TURN, configure Cloudflare TURN or another relay server-side with `TURN_CLOUDFLARE_*`/`ICE_SERVERS`; there is no login-form ICE/TURN field. Refreshed lists are passed per call through `rtcConfiguration`.
 
 <a id="production-operation"></a>
 
@@ -709,7 +735,7 @@ The connector is one process with one state file:
 - keep `STATE_DATABASE_PATH` and `MEDIA_STORAGE_DIR` on a persistent disk, and `STATE_ENCRYPTION_KEY` in your secret manager;
 - use a process manager with bounded graceful shutdown.
 
-On restart, signed-in agents stay signed in, recording and media links keep working, queued Salesforce work resumes, and each agent's stream is sent what arrived while the connector was down. Restart recovery is covered by automated tests; exercising it on a deployed connector is on the [verification checklist](verification.md).
+On restart, signed-in agents stay signed in, recording and media links keep working, queued Salesforce work resumes, and each agent's stream is sent what arrived while the connector was down. Restart recovery is covered by automated tests; exercising it on a deployed connector is on the [verification checklist](docs/verification.md). RTC token minting still rechecks the current `VOICEML_AGENTS` binding, so configuration removal/rotation can require reauthentication.
 
 ### Reverse proxy
 
@@ -723,8 +749,8 @@ On `SIGTERM` or `SIGINT` the connector stops the Pub/Sub subscription, gives Sal
 
 ### Secrets and logs
 
-- Mount the SCRT private key, recording-link secret and state encryption key through your secret manager.
-- Do not log request Authorization headers, VoiceML credentials, SIP passwords, or full callback query strings.
+- Mount the SCRT private key, recording-link secret, state encryption key, and server-only `VOICEML_AGENTS` configuration through your secret manager. Store only each agent’s access-key hash, never the raw access key, in that configuration.
+- Do not log request Authorization headers, REST API keys, raw agent access keys, signing secrets, RTC tokens, TURN credentials, or full callback query strings.
 - Restrict access to connector host storage and logs. The state file and uploaded media live on that storage. The server intentionally avoids logging those secrets, but proxy/APM tooling can capture them independently.
 - Set tenant source-CIDR rules to the connector host’s stable egress IP, not browser IPs.
 
@@ -743,7 +769,7 @@ It confirms the process is responding, not that VoiceML or Salesforce is reachab
 
 ## 🗺️ HTTP API reference
 
-All responses are JSON except recording audio and the SSE stream. Authenticated endpoints require:
+All responses are JSON except recording audio and the SSE stream. All `/api` responses use `Cache-Control: no-store`. Authenticated endpoints require both:
 
 ```text
 Authorization: Bearer <agent-session-token>
@@ -754,8 +780,9 @@ X-CSRF-Token: <agent-csrf-token>
 | --- | --- | --- |
 | `GET /api/health` | Public | Process health only |
 | `GET /api/config` | Agent | Deployment configuration for the browser: ICE servers (with any TURN credentials) and the upload limit. Configuration is never public |
-| `POST /api/public/session` | VoiceML credential | Validate credential and create an agent session |
-| `GET /api/session` | Agent | Read session metadata, event stream URL, and callback URL |
+| `POST /api/public/session` | Login fields | Validate `accountSid`, REST `apiKey`, `baseUrl`, `identity`, and `agentAccessKey` against VoiceML and the server-only `VOICEML_AGENTS` binding; create an agent session. `callerId` is public tab call configuration, not a server credential |
+| `GET /api/session` | Agent | Read public session metadata, event stream URL, callback URL, and current ICE servers; never returns REST/signing secrets or the access-key hash |
+| `POST /api/voiceml/token` | Agent bearer+CSRF | Recheck the current `VOICEML_AGENTS` binding and mint/refresh a short-lived RTC JWT; returns `{token,expiresAt,identity,iceServers}` with `no-store` |
 | `POST /api/session/logout` | Agent | Revoke session and associated grants/stream |
 | `GET /api/messages/conversations` | Agent | List contact threads, reusing media grants that are still live |
 | `POST /api/messages/sync` | Agent | Walk history from the newest page (or from `cursor`, a previous response's `next`) for a bounded number of pages; `stopWhenKnown` stops at the first page that changed nothing |
@@ -771,12 +798,14 @@ X-CSRF-Token: <agent-csrf-token>
 | `POST /api/voiceml/calls/{callSid}/recordings/Twilio.CURRENT` | Agent | Pause (`Status=paused`) or resume (`Status=in-progress`) |
 | `POST /api/voiceml/recording-links` | Agent | Resolve recording metadata and create a signed playback grant |
 | `GET /api/public/recordings/{grantId}/content` | Signed, expiring grant | Stream recording audio with Range support |
-| `GET /api/voiceml/sip-domains/{domainSid}/recording` | Agent | Read direct-device recording configuration |
-| `POST /api/voiceml/sip-domains/{domainSid}/recording` | Agent | Update direct-device recording mode/trim |
+| `GET /api/voiceml/sip-domains/{domainSid}/recording` | Agent | Optional separate SIP-domain recording administration; not browser RTC signalling or Call-SID derivation |
+| `POST /api/voiceml/sip-domains/{domainSid}/recording` | Agent | Update that optional recording mode/trim; live behavior requires VoiceML/TwiML validation |
 | `GET /api/public/events/{streamId}` | Random stream token | Subscribe to the agent’s VoiceML SSE events; a reconnecting browser resumes after the last event it received |
 | `POST /api/public/voiceml/events/{webhookId}` | VoiceML HMAC | Ingest recording, transcription, inbound-message, and delivery-receipt callbacks |
 
-Session creation returns `sessionToken`, `csrfToken`, `eventsUrl`, `webhookUrl`, `accountSid`, `baseUrl`, `expiresAt`, and `iceServers`. It never returns the VoiceML API key.
+`POST /api/public/session` requires `accountSid`, REST `apiKey`, `baseUrl`, `identity`, and `agentAccessKey`; the login form’s sixth field, `callerId`, remains public tab-scoped call configuration and is supplied as outgoing `From`. The server looks up the identity in `VOICEML_AGENTS`, requires the account to match, and SHA-256/timing-safe verifies the access key against `accessKeySha256`. Session creation returns `sessionToken`, `csrfToken`, `eventsUrl`, `webhookUrl`, `accountSid`, `baseUrl`, `identity`, `expiresAt`, and `iceServers`. It never returns the REST key, raw agent access key, `accessKeySha256`, signing-key SID/secret, or outgoing application SID. The sealed server session stores the REST key, signing secret and access-key hash; `SessionStore`’s public return exposes none of them.
+
+`POST /api/voiceml/token` remains bearer+CSRF protected and returns JSON `{token,expiresAt,identity,iceServers}` with `Cache-Control: no-store`. `VOICEML_TOKEN_TTL_SECONDS` defaults to `3600`, minimum `120`, and maximum `86400`. Every mint rechecks the current `VOICEML_AGENTS` binding; removing the entry or rotating its account, signing key/secret, outgoing application, or access-key hash causes reauthentication after the updated configuration is loaded. The login does not ask for `signingKeySid`, `signingKeySecret`, or `outgoingApplicationSid`. The signing secret is never sent to the browser; the signing-key SID and outgoing application are fixed server-side and appear inside the signed JWT where the SDK requires them.
 
 <a id="verification"></a>
 
@@ -797,19 +826,22 @@ npm run build
 npm run test:coverage
 ```
 
-The suite covers call lifecycle and duplicate-event suppression, SIP session behavior, DTMF and hold, SCRT JWTs and payloads, VoiceML paths/forms, session expiry and CSRF, signed playback and Range streaming, callback validation/deduplication, the agent's event log and resume after a disconnect or a restart, SSE delivery, SMS/MMS send/upload/download, opt-out, delivery races, Salesforce OAuth, Interaction payloads, AgentWork, attachment re-hosting, Pub/Sub replay, the sealed state database and its transactions, and restart recovery at the store, bridge and HTTP level.
+Run `npm test` for the current count; this README intentionally uses a command badge rather than a potentially stale numeric count. The suite covers official RTC `Device`/`Call` adaptation, token refresh and late real-Call-SID binding, per-call ICE/microphone constraints, DTMF validation and disabled hold/resume errors, `VOICEML_AGENTS` account/access-key/hash verification and configuration-change reauthentication, bearer+CSRF/`no-store` token handling, v2 secret exclusion and legacy-store removal, call lifecycle and duplicate-event suppression, SCRT JWTs and payloads, VoiceML paths/forms, session expiry and CSRF, signed playback and Range streaming, callback validation/deduplication, the agent's event log and resume after a disconnect or a restart, SSE delivery, SMS/MMS send/upload/download, opt-out, delivery races, Salesforce OAuth, Interaction payloads, AgentWork, attachment re-hosting, Pub/Sub replay, the sealed state database and its transactions, and restart recovery at the store, bridge and HTTP level.
 
 ### Required live checks
 
 Use a scratch org and the dedicated real VoiceML test numbers. The detailed checklist is in [`docs/verification.md`](docs/verification.md). At minimum:
 
 - deploy metadata and import a Contact Center;
-- register two distinct agents and make an outbound and inbound call;
-- verify two-way audio, DTMF, mute, hold/resume, decline, and both hangup directions;
+- configure two agents with distinct `VOICEML_AGENTS` entries, signing keys, and high-entropy access keys; verify a wrong access key/account fails and removing or rotating the server binding requires reauthentication;
+- confirm the browser has exactly the six login fields, never receives signing material or the outgoing application SID, and v2 storage contains no REST key, agent access key, signing material, RTC token, or TURN credential;
+- verify token responses require bearer+CSRF, use `no-store`, and return `{token,expiresAt,identity,iceServers}`;
+- make outbound and inbound calls through the official SDK; verify the server-fixed TwiML application handles case-sensitive `To`, `From`, and `VendorCallKey`, explicitly applies `From` as caller ID, and the adapter captures the actual Call SID even when it is initially `null`;
+- verify two-way audio, DTMF (`0-9`, `*`, `#`, lowercase `w` only), mute, decline, and both hangup directions; confirm hold/resume is disabled with `holdEnabled=false` and typed errors rather than expecting it to work;
 - confirm exactly one Voice Call and one terminal event per call;
-- verify direct-device recording has both tracks, seeking works in Salesforce, and links expire correctly;
+- validate recording and callback correlation on the actual VoiceML/TwiML path, including seeking in Salesforce and expiring links; optional SIP-domain helpers are not browser signalling or proof of direct-device behavior;
 - verify final transcripts once per track and duplicate callbacks do not duplicate them;
-- verify callback replay during a disconnect, then restart the connector: agents stay signed in and receive what arrived meanwhile;
+- verify callback replay during a disconnect, then restart the connector: agents stay signed in and receive what arrived meanwhile, subject to the current agent-binding check;
 - send a text-only SMS and a media-only MMS, verify VoiceML `MessageSid` and status progression, and play the attachment through the signed grant;
 - deliver the same inbound MMS twice and confirm one message, one Salesforce interaction, and one work item;
 - verify STOP returns 21610 on the next send, START re-enables it, and HELP does not change block state;
@@ -822,17 +854,21 @@ Use a scratch org and the dedicated real VoiceML test numbers. The detailed chec
 
 | Symptom | What to check |
 | --- | --- |
-| `401` when creating a session | VoiceML AccountSid/API key, tenant source-CIDR policy, API base URL allowlist, and HTTPS origin |
-| `403`, `429` or `503` when creating a session | `VOICEML_ALLOWED_ACCOUNT_SIDS`, the per-address sign-in limit (`SESSION_RATE_LIMIT_PER_MINUTE`, and `TRUST_PROXY` behind a proxy), or `SESSION_MAX_ACTIVE` |
-| The connector refuses to start | A setting that would silently disable a limit, a placeholder or short `RECORDING_LINK_SECRET` or `STATE_ENCRYPTION_KEY`, malformed `ICE_SERVERS`, or a state file written by a newer connector; the message names the setting |
-| SIP registration times out | WSS URL, SIP password, Auth/Registrations mapping, firewall/NAT, and whether another client already owns the same AOR |
-| Inbound calls do not arrive | Registration state, competing registrations for the same identity, SIP-domain routing, and the second-call 486 rule |
-| Microphone is never requested | This is intentional until dial/answer. If it still fails then, check HTTPS, browser permission, and Salesforce iframe microphone delegation |
-| Call connects but there is no audio | Remote-audio playback/autoplay, ICE/STUN reachability, Opus support, and whether the network requires TURN |
-| Hold fails or state becomes inconsistent | Re-INVITE support through the SIP path and whether a second re-INVITE is already pending |
-| `400`/`404` during recording control | Whether the call is FreeSWITCH-owned or direct-device, and whether the derived VoiceML Call SID matches the call-record row |
-| Recording playback returns `403` | Grant expiry, logout revocation, signing-secret rotation, or `PUBLIC_BASE_URL` differing from the URL Salesforce used |
-| Callback signature is invalid | Exact public scheme/host/path, the tenant API key used for HMAC, and proxy/body transformations |
+| `401` when creating a session | VoiceML AccountSid/REST API key, tenant source-CIDR policy, `baseUrl` allowlist, and HTTPS origin. Agent-access failures are separately reported as `403 AGENT_ACCESS_DENIED` |
+| `403 AGENT_ACCESS_DENIED` | The identity exists in `VOICEML_AGENTS`, its `accountSid` matches the login, and the raw `agentAccessKey` hashes to that entry’s `accessKeySha256`. Use a high-entropy key from `openssl rand -hex 32`, not a human password; check for accidental whitespace or reuse |
+| `403 IDENTITY_NOT_ALLOWED` or `403 AGENT_CONFIGURATION_CHANGED` when minting/refreshing a token | The current `VOICEML_AGENTS` entry was removed or its account, signing key/secret, outgoing application, or access-key hash changed. Load the intended server configuration and sign in again; existing sessions do not bypass the recheck |
+| Other `403`, `429` or `503` when creating a session | `VOICEML_ALLOWED_ACCOUNT_SIDS`, the per-address sign-in limit (`SESSION_RATE_LIMIT_PER_MINUTE`, and `TRUST_PROXY` behind a proxy), or `SESSION_MAX_ACTIVE` |
+| The connector refuses to start | Malformed `VOICEML_AGENTS` JSON or entries (including missing fields, duplicate signing keys or access-key hashes, or a non-64-hex access-key hash), `VOICEML_TOKEN_TTL_SECONDS` below `120` or above `86400`, a placeholder/short `RECORDING_LINK_SECRET` or `STATE_ENCRYPTION_KEY`, malformed `ICE_SERVERS`, or a state file written by a newer connector; the message names the setting |
+| Official SDK registration or token refresh fails | RTC token response and expiry, current `VOICEML_AGENTS` binding, WSS reachability and `SOFTPHONE_WSS_ORIGINS` CSP, firewall/NAT, and SDK error events. Do not look for browser signing secrets or a login-form outgoing application field |
+| Inbound calls do not arrive | Official `Device` registration state, identity/application routing in VoiceML, WSS/CSP, and the second-call status `486` rule |
+| Microphone is never requested | This is intentional until dial/answer. Selection is applied through per-call `rtcConstraints`; if it still fails then, check HTTPS, browser permission, the selected device, and Salesforce iframe microphone delegation |
+| Call connects but there is no audio | SDK-owned remote-audio playback/autoplay, ICE/STUN reachability, refreshed per-call `rtcConfiguration` and TURN, negotiated codec (the adapter prefers Opus then PCMU), and media firewall policy |
+| Hold or resume is requested | This is intentionally unsupported in SDK 0.4.0: `holdEnabled=false` and typed `CAN_NOT_TOGGLE_HOLD`/`CAN_NOT_RESUME_CALL` errors are expected. Do not troubleshoot it as a re-INVITE feature |
+| DTMF is rejected or not delivered | Use only `0-9`, `*`, `#`, and lowercase `w`; `A-D` are invalid. Since `sendDigits()` returns `void`, inspect the Call `error` event for delivery/transport failures rather than awaiting a delivery result |
+| CSP or EndpointEvents errors | Keep `data:` in `media-src` for SDK sounds, configured VoiceML HTTPS origins from `VOICEML_ALLOWED_BASE_URLS` in `connect-src`, and the required WSS origins in `SOFTPHONE_WSS_ORIGINS` |
+| `400`/`404` during recording control | Whether the actual `Call.parameters.CallSid` is available yet (outgoing it may initially be `null`), whether the owning VoiceML/TwiML layer supports the operation, and whether live callback correlation is configured. Optional SIP-domain helpers do not derive a Call SID |
+| Recording playback returns `403` | Grant expiry, logout revocation, recording-link secret rotation, or `PUBLIC_BASE_URL` differing from the URL Salesforce used |
+| Callback signature is invalid | Exact public scheme/host/path, the tenant REST API key used for HMAC, and proxy/body transformations |
 | Duplicate Salesforce connect/hangup UI | Check for custom code publishing events outside the adapter; command-originated events belong to the base SDK, provider-originated events to the adapter |
 | Metadata fails to deploy | Salesforce CLI version, `sourceApiVersion`, Partner Telephony enablement, and the vendor API name/namespace |
 | The connector refuses to start: `STATE_ENCRYPTION_KEY` is not the key that sealed the state database | The key changed. Restore the previous key. Moving the state file aside starts empty: every agent signs in again and what was stored is gone |
@@ -847,23 +883,24 @@ src/
   telephony-connector.js    TelephonyConnector implementation
   voiceml-sdk.js            Call state machine and SCRT/VoiceML event mapping
   softphone/
-    sip-softphone.js        SIP.js registration, calls, media, controls
-  api-client.js             Browser → backend API client
-  ice-servers.js            Default Google/Cloudflare STUN servers (shared with the backend)
+    voiceml-rtc-softphone.js Official @voicetel.com/voiceml-rtc Device/Call adapter
+  api-client.js             Browser → backend API client, including RTC token refresh
+  ice-servers.js            Re-export of the official SDK's two STUN defaults (shared with the backend)
   event-stream.js           Per-agent SSE client
   messages.js               Standalone SMS/MMS conversation UI
   call-model.js             Salesforce PhoneCall construction and active-call DTOs
   config.js                 Salesforce/agent/destination normalization
-  session.js                Tab-scoped session persistence
-  main.js, login.js         Browser entry points
+  session.js                Minimal v2 public session persistence; legacy v1 removal
+  main.js, login.js         Browser entry points and six-field login
 
 server/
-  app.js                    Express routes and security headers
+  app.js                    Express routes, agent access-key verification, no-store API headers and CSP
+  access-token.js           Short-lived RTC JWT validation/minting
   index.js                  Process startup/shutdown
-  config.js                 Environment configuration
+  config.js                 Environment configuration, including server-only VOICEML_AGENTS
   state-db.js               SQLite state database: schema, transactions, sealed values, expiry
   state-key.js              STATE_ENCRYPTION_KEY parsing
-  session-store.js          Expiring sessions, what they created, and recording grants
+  session-store.js          Sealed expiring sessions/credentials, public-safe returns, ownership and recording grants
   job-store.js              Work owed to Salesforce, queued across restarts
   scv-client.js             Salesforce SCRT + RS256 JWT client
   voiceml-client.js         VoiceML REST client
@@ -894,19 +931,20 @@ tests/                      Unit and local HTTP integration tests
 
 ## 🛠️ Development roadmap
 
-1. Run the complete scratch-org/PSTN checklist with real VoiceML test numbers.
+1. Run the complete scratch-org/PSTN checklist with real VoiceML test numbers, including the server-fixed TwiML parameters/caller ID, real Call-SID/callback correlation, agent access-key failure, and configuration-rotation reauthentication checks.
 2. Exercise restart recovery on a deployed connector. Sessions, grants, event logs, callback jobs and correlation are durable and expire on their own; a second replica would need a networked database and cross-replica delivery, to be added when a deployment needs it.
-3. Automate per-agent SIP provisioning and VoiceML application/callback management.
-4. Add direct-device recording transcription and call-record association.
+3. Automate secure server-side `VOICEML_AGENTS` provisioning, high-entropy access-key/hash rotation, and VoiceML application/callback management. Never automate raw access keys or signing secrets into browser configuration.
+4. Validate any optional SIP-domain recording/transcription workflow separately, including offline transcription and call-record association if required; do not present it as browser RTC signalling or Call-SID derivation.
 5. Implement transfer/conference/supervision only after live VoiceML behavior is captured and verified, then enable those SCV capabilities.
-6. Add operator guidance for sizing Cloudflare TURN usage on restricted agent networks (generation, refresh and STUN fallback are implemented).
-7. Complete the live messaging verification of signed StatusCallbacks. Salesforce conversation correlation and message/delivery status are durable, and Pub/Sub replay positions are kept in `SFDC_PUB_SUB_REPLAY_FILE`.
+6. Revisit hold/resume only if a future official RTC SDK exposes a supported API; until then keep `holdEnabled=false` and the typed unsupported-control errors.
+7. Add operator guidance for sizing Cloudflare TURN usage on restricted agent networks (generation, per-call refresh and STUN fallback are implemented).
+8. Complete the live messaging verification of signed StatusCallbacks. Salesforce conversation correlation and message/delivery status are durable, and Pub/Sub replay positions are kept in `SFDC_PUB_SUB_REPLAY_FILE`.
 
 <a id="third-party-notices"></a>
 
 ## 📜 Third-party notices
 
-Salesforce’s connector SDK is used unmodified under its upstream terms. Salesforce does not endorse VoiceML or VoiceTel. Upstream notices and license texts are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`licenses/`](licenses/). No demo private keys, sample credentials, generated Salesforce bundles, or sample audio are included.
+Salesforce’s connector SDK and the official `@voicetel.com/voiceml-rtc` 0.4.0 SDK are used unmodified under their upstream terms; `sip.js` 0.21.2 remains the RTC SDK’s exact peer dependency. Salesforce does not endorse VoiceML or VoiceTel. Upstream notices and license texts are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`licenses/`](licenses/), including `licenses/voiceml-rtc-sdk.txt` and `licenses/sip-js.txt`. No demo private keys, sample credentials, generated Salesforce bundles, or sample audio are included.
 
 Primary development and production infrastructure: [VoiceTel Communications](https://voicetel.com).
 

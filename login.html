@@ -10,23 +10,20 @@
         <main class="login-shell">
             <img src="/voiceml.svg" alt="VoiceML" class="brand" />
             <h1>Connect your VoiceML account</h1>
-            <p class="hint">Credentials are used only for this browser tab. The VoiceML API key is held in an expiring server session and is never saved in browser storage.</p>
+            <p class="hint">These credentials create only this browser tab’s expiring server session. RTC signing secrets stay in server configuration and are never sent to the browser or saved in browser storage.</p>
             <form id="login-form">
                 <fieldset>
                     <legend>VoiceML REST API</legend>
                     <label>Account SID<input name="accountSid" required pattern="AC[0-9a-fA-F]{32}" autocomplete="off" /></label>
-                    <label>API key<input name="apiKey" type="password" required autocomplete="off" /></label>
+                    <label>REST API key<input name="apiKey" type="password" required autocomplete="off" /></label>
                     <label>API base URL<input name="baseUrl" type="url" value="https://voiceml.voicetel.com" required /></label>
                 </fieldset>
                 <fieldset>
-                    <legend>WebRTC softphone</legend>
-                    <label>SIP username<input name="sipUsername" required autocomplete="username" /></label>
-                    <label>SIP password<input name="sipPassword" type="password" required autocomplete="current-password" /></label>
-                    <label>SIP domain<input name="sipDomain" required placeholder="example.vml.voice.tel" /></label>
-                    <label>Secure WebSocket URL<input name="wssServer" type="url" required placeholder="wss://edge.example.com:7443" /></label>
+                    <legend>Official VoiceML RTC SDK</legend>
+                    <label>Agent identity<input name="identity" required pattern="[A-Za-z0-9_]{1,121}" autocomplete="username" placeholder="agent_1" /></label>
+                    <label>Agent access key<input name="agentAccessKey" type="password" required autocomplete="off" /></label>
                     <label>Caller ID<input name="callerId" type="tel" required placeholder="+E.164 number" /></label>
-                    <label>ICE / TURN servers (optional JSON)<textarea name="iceServers" rows="2" spellcheck="false" placeholder='[{"urls":"turn:turn.example.com:3478","username":"…","credential":"…"}]'></textarea></label>
-                    <p class="hint">Leave empty to use the deployment default. Each entry needs a <code>urls</code> value starting with <code>stun:</code> or <code>turn:</code>; TURN needs <code>username</code> and <code>credential</code>.</p>
+                    <p class="hint">The identity and access key must match the agent’s server-side <code>VOICEML_AGENTS</code> entry. That entry also fixes the account, RTC signing key and outgoing TwiML application. The application must route calls using the <code>To</code>, <code>From</code> and <code>VendorCallKey</code> parameters supplied by the connector.</p>
                 </fieldset>
                 <button type="submit">Connect</button>
                 <details id="callback-details" hidden>

@@ -35,8 +35,17 @@ export class SessionStore {
         this.activity = new Map();
     }
 
-    // The returned session is what the agent is given: never the API key.
-    async create({ accountSid, apiKey, baseUrl }, { ttlSeconds = this.ttlSeconds } = {}) {
+    // The public session never contains REST/signing keys or the agent key hash.
+    async create({
+        accountSid,
+        apiKey,
+        baseUrl,
+        identity,
+        signingKeySid,
+        signingKeySecret,
+        outgoingApplicationSid,
+        accessKeySha256,
+    }, { ttlSeconds = this.ttlSeconds } = {}) {
         const sessionToken = token();
         const csrfToken = token();
         const eventStreamToken = token();
@@ -53,12 +62,22 @@ export class SessionStore {
             baseUrl,
             key(csrfToken),
             // Sealed together: whoever opens the database holds no token and no tenant key.
-            this.state.seal({ sessionToken, apiKey, eventStreamToken, webhookId }),
+            this.state.seal({
+                sessionToken,
+                apiKey,
+                eventStreamToken,
+                webhookId,
+                identity,
+                signingKeySid,
+                signingKeySecret,
+                outgoingApplicationSid,
+                accessKeySha256,
+            }),
             time,
             expiresAt,
         ));
         this.activity.set(sessionKey, time);
-        return { sessionToken, csrfToken, eventStreamToken, webhookId, accountSid, baseUrl, expiresAt };
+        return { sessionToken, csrfToken, eventStreamToken, webhookId, accountSid, baseUrl, identity, expiresAt };
     }
 
     async get(sessionToken, csrfToken) {

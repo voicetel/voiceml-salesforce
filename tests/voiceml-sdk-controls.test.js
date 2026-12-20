@@ -9,34 +9,37 @@ describe('VoiceML SDK call controls', () => {
         await context.sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
     });
 
-    it('applies mute and hold to the real SIP session', async () => {
+    it('applies mute through the RTC call control', async () => {
         const { sdk, softphone } = context;
         const call = sdk.getActiveCalls().activeCalls[0];
         const muted = await sdk.mute(call);
-        expect(softphone.mute).toHaveBeenCalledWith('sip-outbound-1', true);
+        expect(softphone.mute).toHaveBeenCalledWith('rtc-outbound-1', true);
         expect(muted.isMuted).toBe(true);
         expect(call.callInfo.isMuted).toBe(true);
         await sdk.unmute(call);
-        expect(softphone.mute).toHaveBeenLastCalledWith('sip-outbound-1', false);
-        const held = await sdk.hold(call);
-        expect(softphone.hold).toHaveBeenCalledWith('sip-outbound-1', true);
-        expect(held.isCustomerOnHold).toBe(true);
-        expect(call.callAttributes.isOnHold).toBe(true);
-        await sdk.resume(call);
-        expect(softphone.hold).toHaveBeenLastCalledWith('sip-outbound-1', false);
-        expect(call.callInfo.isOnHold).toBe(false);
+        expect(softphone.mute).toHaveBeenLastCalledWith('rtc-outbound-1', false);
+        expect(call.callInfo.isMuted).toBe(false);
+    });
+
+    it('does not emulate hold, which the official RTC SDK does not expose', async () => {
+        const { sdk } = context;
+        const call = sdk.getActiveCalls().activeCalls[0];
+        await expect(sdk.hold(call)).rejects.toMatchObject({ type: 'CAN_NOT_TOGGLE_HOLD' });
+        await expect(sdk.resume(call)).rejects.toMatchObject({ type: 'CAN_NOT_RESUME_CALL' });
+        expect(call.callInfo.holdEnabled).toBe(false);
     });
 
     it('validates DTMF before touching the active call', async () => {
         const { sdk, softphone } = context;
-        await sdk.sendDigits('42*#');
-        expect(softphone.sendDigits).toHaveBeenCalledWith('sip-outbound-1', '42*#');
+        await sdk.sendDigits('42*#w');
+        expect(softphone.sendDigits).toHaveBeenCalledWith('rtc-outbound-1', '42*#w');
         await expect(sdk.sendDigits('11200')).resolves.toBeUndefined();
         await expect(sdk.sendDigits('DROP TABLE')).rejects.toThrow('invalid character');
+        await expect(sdk.sendDigits('ABCD')).rejects.toThrow('invalid character');
         expect(softphone.sendDigits).toHaveBeenCalledTimes(2);
     });
 
-    it('starts, pauses, and resumes recording using the derived VoiceML Call SID', async () => {
+    it('starts, pauses, and resumes recording using the SDK-provided VoiceML Call SID', async () => {
         const { sdk, api } = context;
         const call = sdk.getActiveCalls().activeCalls[0];
         const paused = await sdk.pauseRecording(call);
@@ -54,7 +57,7 @@ describe('VoiceML SDK call controls', () => {
         const { sdk, api, softphone } = context;
         const call = sdk.getActiveCalls().activeCalls[0];
         softphone.emit('recording', {
-            sessionId: 'sip-outbound-1',
+            sessionId: 'rtc-outbound-1',
             recordingSid: RECORDING_SID,
             duration: 12.4,
         });
@@ -80,7 +83,7 @@ describe('VoiceML SDK call controls', () => {
     it('routes partial and final transcripts to their respective SCRT resources', async () => {
         const { api, softphone } = context;
         softphone.emit('transcription', {
-            sessionId: 'sip-outbound-1',
+            sessionId: 'rtc-outbound-1',
             text: 'partial words',
             track: 'inbound_track',
             final: false,
@@ -88,7 +91,7 @@ describe('VoiceML SDK call controls', () => {
             endTime: 200,
         });
         softphone.emit('transcription', {
-            sessionId: 'sip-outbound-1',
+            sessionId: 'rtc-outbound-1',
             text: 'final words',
             track: 'outbound_track',
             final: true,

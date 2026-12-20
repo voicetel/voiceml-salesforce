@@ -22,8 +22,8 @@ describe('connector configuration', () => {
         expect(normalizeTenant({})).toBeNull();
         expect(() => normalizeTenant({ scrtUrl: 'https://example.my.salesforce-scrt.com' })).toThrow('configuration is incomplete');
     });
-    it('derives the agent identity from the softphone when Salesforce supplies none', () => {
-        const agent = normalizeAgent({}, { callerId: CALLER_ID, sipUsername: 'agent1' });
+    it('derives the agent identity from the RTC configuration when Salesforce supplies none', () => {
+        const agent = normalizeAgent({}, { callerId: CALLER_ID, identity: 'agent1' });
         expect(agent.id).toBe('agent1');
         expect(agent.contact.phoneNumber).toBe(CALLER_ID);
         expect(normalizeAgent().callerId).toBeUndefined();

@@ -55,8 +55,7 @@ function iceServers(value) {
         throw new Error('ICE_SERVERS must be a JSON array of up to 10 entries, each with "urls" starting with stun: or turn:');
     }
     // Configured servers (typically TURN, which always needs credentials)
-    // supplement Google's STUN servers instead of replacing them, so the
-    // default is always "Google STUN plus whatever TURN was configured".
+    // supplement the official SDK's STUN defaults instead of replacing them.
     const seen = new Set(DEFAULT_ICE_SERVERS.map((entry) => entry.urls));
     const merged = [...DEFAULT_ICE_SERVERS];
     for (const entry of parsed) {
@@ -67,7 +66,7 @@ function iceServers(value) {
         }
     }
     if (merged.length > 12) {
-        throw new Error('ICE_SERVERS may add at most 5 servers beyond the default STUN servers');
+        throw new Error('ICE_SERVERS may add at most 10 servers beyond the default STUN servers');
     }
     return merged;
 }
@@ -88,7 +87,7 @@ function trustProxy(value) {
     return text;
 }
 
-// Origins the softphone may open a WebSocket to, for the page's CSP.
+// Origins the official RTC SDK may open a WebSocket to, for the page's CSP.
 function wssOrigins(value) {
     return list(value).map((entry) => {
         let url;
@@ -127,6 +126,71 @@ function turnConfig(env) {
     };
 }
 
+function rtcTokenTtl(value) {
+    const ttlSeconds = positiveInteger(value, 3600, 'VOICEML_TOKEN_TTL_SECONDS');
+    // Very short tokens can expire while the browser is still registering them.
+    // The adapter also derives its refresh lead from each token's actual expiry.
+    if (ttlSeconds < 120) {
+        throw new Error('VOICEML_TOKEN_TTL_SECONDS must be at least 120 seconds');
+    }
+    if (ttlSeconds > 86400) {
+        throw new Error('VOICEML_TOKEN_TTL_SECONDS must not exceed 86400 (24 hours)');
+    }
+    return ttlSeconds;
+}
+
+// Agent RTC credentials live only in server configuration. The access-key hash
+// authenticates the login; the remaining fields bind that login to one account,
+// identity, signing key and outgoing application.
+function agents(value) {
+    const text = (value || '').trim();
+    if (!text) {
+        return new Map();
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    } catch {
+        throw new Error('VOICEML_AGENTS must be a JSON object keyed by agent identity');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('VOICEML_AGENTS must be a JSON object keyed by agent identity');
+    }
+    const result = new Map();
+    const owners = new Map();
+    const accessKeyOwners = new Map();
+    for (const [identity, agent] of Object.entries(parsed)) {
+        const valid = /^[A-Za-z0-9_]{1,121}$/.test(identity)
+            && agent && typeof agent === 'object' && !Array.isArray(agent)
+            && typeof agent.accountSid === 'string' && /^AC[0-9a-f]{32}$/i.test(agent.accountSid)
+            && typeof agent.signingKeySid === 'string' && /^SK[0-9a-f]{32}$/i.test(agent.signingKeySid)
+            && typeof agent.signingKeySecret === 'string' && agent.signingKeySecret.length > 0 && agent.signingKeySecret.length <= 512
+            && typeof agent.outgoingApplicationSid === 'string' && /^AP[0-9a-f]{32}$/i.test(agent.outgoingApplicationSid)
+            && typeof agent.accessKeySha256 === 'string' && /^[0-9a-f]{64}$/i.test(agent.accessKeySha256);
+        if (!valid) {
+            throw new Error(`VOICEML_AGENTS entry ${identity} must contain accountSid, signingKeySid, signingKeySecret, outgoingApplicationSid and a SHA-256 accessKeySha256`);
+        }
+        const canonicalSid = agent.signingKeySid.toLowerCase();
+        if (owners.has(canonicalSid)) {
+            throw new Error(`VOICEML_AGENTS signing key ${agent.signingKeySid} is assigned to both ${owners.get(canonicalSid)} and ${identity}; use a distinct key per agent`);
+        }
+        const accessKeyHash = agent.accessKeySha256.toLowerCase();
+        if (accessKeyOwners.has(accessKeyHash)) {
+            throw new Error(`VOICEML_AGENTS accessKeySha256 is assigned to both ${accessKeyOwners.get(accessKeyHash)} and ${identity}; use a distinct access key per agent`);
+        }
+        result.set(identity, {
+            accountSid: agent.accountSid,
+            signingKeySid: agent.signingKeySid,
+            signingKeySecret: agent.signingKeySecret,
+            outgoingApplicationSid: agent.outgoingApplicationSid,
+            accessKeySha256: accessKeyHash,
+        });
+        owners.set(canonicalSid, identity);
+        accessKeyOwners.set(accessKeyHash, identity);
+    }
+    return result;
+}
+
 export { DEFAULT_ICE_SERVERS };
 
 export function loadConfig(env = process.env) {
@@ -138,7 +202,7 @@ export function loadConfig(env = process.env) {
         // Set when a reverse proxy fronts the connector, so client addresses are
         // read from the proxy's forwarded header rather than the proxy itself.
         trustProxy: trustProxy(env.TRUST_PROXY),
-        // Empty allows the softphone to reach any wss:// server the agent enters.
+        // Empty allows the official SDK to reach any wss:// server.
         softphoneWssOrigins: wssOrigins(env.SOFTPHONE_WSS_ORIGINS),
         scvPrivateKey: env.SCV_PRIVATE_KEY || null,
         scvPrivateKeyFile: env.SCV_PRIVATE_KEY_FILE || null,
@@ -155,6 +219,7 @@ export function loadConfig(env = process.env) {
             : ['https://voiceml.voicetel.com'],
         // Empty allows any VoiceML account that can sign in to the allowed hosts.
         voicemlAllowedAccountSids: list(env.VOICEML_ALLOWED_ACCOUNT_SIDS),
+        voicemlAgents: agents(env.VOICEML_AGENTS),
         recordingLinkSecret: signedLinkSecret(env.RECORDING_LINK_SECRET),
         recordingLinkTtlSeconds: positiveInteger(env.RECORDING_LINK_TTL_SECONDS, 300, 'RECORDING_LINK_TTL_SECONDS'),
         mediaStorageDir: path.resolve(env.MEDIA_STORAGE_DIR || 'data/media'),
@@ -169,6 +234,7 @@ export function loadConfig(env = process.env) {
         sessionTtlSeconds: positiveInteger(env.SESSION_TTL_SECONDS, 28800, 'SESSION_TTL_SECONDS'),
         sessionMaxActive: positiveInteger(env.SESSION_MAX_ACTIVE, 1000, 'SESSION_MAX_ACTIVE'),
         sessionRateLimitPerMinute: positiveInteger(env.SESSION_RATE_LIMIT_PER_MINUTE, 30, 'SESSION_RATE_LIMIT_PER_MINUTE'),
+        voicemlTokenTtlSeconds: rtcTokenTtl(env.VOICEML_TOKEN_TTL_SECONDS),
         requestTimeoutMs: positiveInteger(env.REQUEST_TIMEOUT_MS, 12000, 'REQUEST_TIMEOUT_MS'),
         syncMaxPages: positiveInteger(env.MESSAGE_SYNC_MAX_PAGES, 20, 'MESSAGE_SYNC_MAX_PAGES'),
         maintenanceIntervalMs: positiveInteger(env.MAINTENANCE_INTERVAL_MS, 600000, 'MAINTENANCE_INTERVAL_MS'),

@@ -35,6 +35,15 @@ describe('browser connector API client', () => {
         expect(options.headers['X-CSRF-Token']).toBeUndefined();
     });
 
+    it('fetches RTC access tokens with the agent session and CSRF token', async () => {
+        await api.createRtcToken();
+        const [url, options] = fetchImpl.mock.calls[0];
+        expect(url).toBe('/api/voiceml/token');
+        expect(options.method).toBe('POST');
+        expect(options.headers.Authorization).toBe('Bearer session-token');
+        expect(options.headers['X-CSRF-Token']).toBe('csrf-token');
+    });
+
     it('uses VoiceML recording resources and no secrets in the URL', async () => {
         await api.setRecordingPaused('CAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', true);
         const [url, options] = fetchImpl.mock.calls[0];

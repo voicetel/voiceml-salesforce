@@ -4,7 +4,7 @@ import { createApp } from '../server/app.js';
 import { EventHub } from '../server/event-hub.js';
 import { SessionStore } from '../server/session-store.js';
 import { HttpError } from '../server/http.js';
-import { appConfig, CALLER_ID, CUSTOMER_NUMBER, sessionCredentials, testState } from './helpers.js';
+import { appConfig, CALLER_ID, CUSTOMER_NUMBER, sessionCredentials, signInCredentials, testState } from './helpers.js';
 
 const INBOUND_SID = 'SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const SCRT = 'https://example.my.salesforce-scrt.com';
@@ -178,7 +178,7 @@ describe('webhook hand-off to the Salesforce bridge', () => {
         const signedIn = await fetch(`${baseUrl}/api/public/session`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(sessionCredentials()),
+            body: JSON.stringify(signInCredentials()),
         });
         expect(signedIn.status).toBe(201);
         expect(await bridge.idle()).toBe(0);

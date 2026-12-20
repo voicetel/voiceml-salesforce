@@ -20,11 +20,11 @@ export function normalizeTenant(callCenterConfig = {}) {
 }
 
 export function normalizeAgent(callCenterConfig = {}, softphone = {}) {
-    const id = callCenterConfig.userId || callCenterConfig.userName || softphone.sipUsername;
-    const name = callCenterConfig.userFullName || callCenterConfig.userName || softphone.sipUsername;
+    const id = callCenterConfig.userId || callCenterConfig.userName || softphone.identity;
+    const name = callCenterConfig.userFullName || callCenterConfig.userName || softphone.identity;
     return {
         id,
-        username: callCenterConfig.userName || softphone.sipUsername,
+        username: callCenterConfig.userName || softphone.identity,
         fullName: name,
         callerId: softphone.callerId,
         contact: {

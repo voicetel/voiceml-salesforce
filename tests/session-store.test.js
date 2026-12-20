@@ -23,7 +23,14 @@ describe('server session and recording grants', () => {
         await expect(store.get('wrong', session.csrfToken)).rejects.toThrow('session is missing');
         // What the agent is given never includes the tenant key; the stored session has it.
         expect(session.apiKey).toBeUndefined();
-        expect((await store.getByToken(session.sessionToken)).apiKey).toBe(sessionCredentials().apiKey);
+        expect(session.signingKeySecret).toBeUndefined();
+        expect(session.accessKeySha256).toBeUndefined();
+        expect(session.identity).toBe('agent1');
+        const stored = await store.getByToken(session.sessionToken);
+        expect(stored.apiKey).toBe(sessionCredentials().apiKey);
+        expect(stored.signingKeySecret).toBe(sessionCredentials().signingKeySecret);
+        expect(stored.outgoingApplicationSid).toBe(sessionCredentials().outgoingApplicationSid);
+        expect(stored.accessKeySha256).toBe(sessionCredentials().accessKeySha256);
     });
 
     it('expires sessions and revokes recording grants on logout', async () => {

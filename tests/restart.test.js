@@ -5,7 +5,7 @@ import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server/app.js';
 import { openState } from '../server/state-db.js';
-import { appConfig, CALLER_ID, CALL_SID, CUSTOMER_NUMBER, RECORDING_SID, sessionCredentials, STATE_ENCRYPTION_KEY, tenant } from './helpers.js';
+import { appConfig, CALLER_ID, CALL_SID, CUSTOMER_NUMBER, RECORDING_SID, sessionCredentials, signInCredentials, STATE_ENCRYPTION_KEY, tenant } from './helpers.js';
 
 const STOP_SID = 'SMcccccccccccccccccccccccccccccccc';
 
@@ -116,7 +116,7 @@ describe('a connector restart', () => {
 
     it('keeps an agent signed in with everything the agent had, and delivers what arrived meanwhile', async () => {
         const before = await start();
-        const signedIn = await request(before.baseUrl, '/api/public/session', { method: 'POST', body: JSON.stringify(sessionCredentials()) });
+        const signedIn = await request(before.baseUrl, '/api/public/session', { method: 'POST', body: JSON.stringify(signInCredentials()) });
         expect(signedIn.status).toBe(201);
         const session = await signedIn.json();
 
@@ -224,7 +224,7 @@ describe('a connector restart', () => {
         };
         const before = await start({ config: messaging, fetchImpl: salesforce });
         const base = before.baseUrl;
-        const signedIn = await (await request(base, '/api/public/session', { method: 'POST', body: JSON.stringify(sessionCredentials()) })).json();
+        const signedIn = await (await request(base, '/api/public/session', { method: 'POST', body: JSON.stringify(signInCredentials()) })).json();
         const callbackUrl = signedIn.webhookUrl;
         const inbound = { MessageSid: 'SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', From: CUSTOMER_NUMBER, To: CALLER_ID, Body: 'Hello' };
         expect((await request(base, new URL(callbackUrl).pathname, {

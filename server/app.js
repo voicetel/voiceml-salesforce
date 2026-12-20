@@ -1,9 +1,11 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import compression from 'compression';
 import express from 'express';
 import multer from 'multer';
+import { createAccessToken, validateAccessTokenConfig } from './access-token.js';
 import { ConversationStore } from './conversation-store.js';
 import { DEFAULT_ICE_SERVERS } from './config.js';
 import { EventHub } from './event-hub.js';
@@ -67,6 +69,49 @@ function newestRecording(list) {
         const rightTime = Date.parse(right.date_created || right.dateCreated || 0) || 0;
         return leftTime - rightTime;
     }).at(-1) || null;
+}
+
+function rtcTokenOptions(session, ttlSeconds) {
+    return {
+        accountSid: session.accountSid,
+        apiKeySid: session.signingKeySid,
+        apiKeySecret: session.signingKeySecret,
+        identity: session.identity,
+        outgoingApplicationSid: session.outgoingApplicationSid,
+        ttlSeconds: ttlSeconds ?? 3600,
+    };
+}
+
+function agentFor(config, identity) {
+    const agent = config.voicemlAgents?.get?.(identity);
+    if (!agent) {
+        throw new HttpError(403, 'VoiceML identity is not configured for this deployment', { code: 'IDENTITY_NOT_ALLOWED' });
+    }
+    return agent;
+}
+
+function verifyAgentLogin(config, { accountSid, identity, agentAccessKey }) {
+    const agent = agentFor(config, identity);
+    const expected = Buffer.from(agent.accessKeySha256, 'hex');
+    const supplied = createHash('sha256').update(typeof agentAccessKey === 'string' ? agentAccessKey : '').digest();
+    if (agent.accountSid.toLowerCase() !== accountSid?.toLowerCase()
+        || expected.length !== supplied.length
+        || !timingSafeEqual(expected, supplied)) {
+        throw new HttpError(403, 'VoiceML agent authentication failed', { code: 'AGENT_ACCESS_DENIED' });
+    }
+    return agent;
+}
+
+function requireAgentSession(config, session) {
+    const agent = agentFor(config, session.identity);
+    const unchanged = agent.accountSid.toLowerCase() === session.accountSid?.toLowerCase()
+        && agent.signingKeySid.toLowerCase() === session.signingKeySid?.toLowerCase()
+        && agent.signingKeySecret === session.signingKeySecret
+        && agent.outgoingApplicationSid.toLowerCase() === session.outgoingApplicationSid?.toLowerCase()
+        && agent.accessKeySha256 === session.accessKeySha256;
+    if (!unchanged) {
+        throw new HttpError(403, 'VoiceML agent configuration changed; sign in again', { code: 'AGENT_CONFIGURATION_CHANGED' });
+    }
 }
 
 // Viewable media is either an upload this connector stored itself, looked up by
@@ -134,15 +179,22 @@ function mediaUrlsOf(value) {
     return urls;
 }
 
-export function contentSecurityPolicy({ publicBaseUrl, softphoneWssOrigins = [] } = {}) {
-    let connectOrigin = '';
-    try {
-        connectOrigin = ` ${new URL(publicBaseUrl).origin}`;
-    } catch {
-        connectOrigin = '';
+export function contentSecurityPolicy({ publicBaseUrl, softphoneWssOrigins = [], voicemlAllowedBaseUrls = [] } = {}) {
+    const connectOrigins = new Set();
+    for (const value of [publicBaseUrl, ...voicemlAllowedBaseUrls]) {
+        try {
+            const url = new URL(value);
+            if (url.protocol === 'https:' || value === publicBaseUrl) {
+                connectOrigins.add(url.origin);
+            }
+        } catch {
+            // Invalid deployment URLs are rejected by their own configuration
+            // validation; CSP simply must not turn one into a broad source.
+        }
     }
+    const httpsOrigins = [...connectOrigins].map((origin) => ` ${origin}`).join('');
     const sockets = softphoneWssOrigins.length > 0 ? softphoneWssOrigins.join(' ') : 'wss:';
-    return `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'${connectOrigin} ${sockets}; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors https://*.lightning.force.com https://*.salesforce.com https://*.my.salesforce.com`;
+    return `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'${httpsOrigins} ${sockets}; media-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors https://*.lightning.force.com https://*.salesforce.com https://*.my.salesforce.com`;
 }
 
 // Configuration and source files must never be reachable over HTTP, even if
@@ -390,6 +442,12 @@ export function createApp({
     });
     app.use(compression());
     app.use(express.json({ limit: '64kb', type: 'application/json' }));
+    // Agent sessions, RTC tokens and TURN credentials must not be reused from
+    // a browser or intermediary cache.
+    app.use('/api', (req, res, next) => {
+        res.set('Cache-Control', 'no-store');
+        next();
+    });
 
     // Runs work that must not affect a response, and says so when it fails.
     const inBackground = (what, work) => {
@@ -428,10 +486,20 @@ export function createApp({
     });
 
     app.post('/api/public/session', route(async (req, res) => {
-        requireFields(req.body, ['accountSid', 'apiKey', 'baseUrl']);
+        res.set('Cache-Control', 'no-store');
+        requireFields(req.body, [
+            'accountSid',
+            'apiKey',
+            'baseUrl',
+            'identity',
+            'agentAccessKey',
+        ]);
         requireSid(req.body.accountSid, 'AC');
         if (typeof req.body.apiKey !== 'string' || req.body.apiKey.length > 512) {
             throw new HttpError(400, 'VoiceML API key is invalid', { code: 'INVALID_API_KEY' });
+        }
+        if (typeof req.body.agentAccessKey !== 'string' || req.body.agentAccessKey.length > 512) {
+            throw new HttpError(400, 'VoiceML agent access key is invalid', { code: 'INVALID_AGENT_ACCESS_KEY' });
         }
         // The allowlist is checked before any credential leaves the connector.
         if (allowedAccountSids.length > 0 && !allowedAccountSids.includes(req.body.accountSid)) {
@@ -444,11 +512,18 @@ export function createApp({
         if (await sessionStore.activeCount() >= maxActiveSessions) {
             throw new HttpError(503, 'Too many agent sessions are active; try again soon', { code: 'SESSION_CAPACITY' });
         }
+        const agent = verifyAgentLogin(config, req.body);
         const session = {
             accountSid: req.body.accountSid,
             apiKey: req.body.apiKey,
             baseUrl: voicemlClient.validateBaseUrl(req.body.baseUrl),
+            identity: req.body.identity,
+            signingKeySid: agent.signingKeySid,
+            signingKeySecret: agent.signingKeySecret,
+            outgoingApplicationSid: agent.outgoingApplicationSid,
+            accessKeySha256: agent.accessKeySha256,
         };
+        validateAccessTokenConfig(rtcTokenOptions(session, config.voicemlTokenTtlSeconds));
         await voicemlClient.validateCredentials(session);
         const created = await sessionStore.create(session);
         bridgeRemembers(created.sessionToken);
@@ -476,10 +551,24 @@ export function createApp({
         res.json({
             accountSid: req.voicemlSession.accountSid,
             baseUrl: req.voicemlSession.baseUrl,
+            identity: req.voicemlSession.identity,
             expiresAt: req.voicemlSession.expiresAt,
             iceServers: await resolveIceServers(),
             eventsUrl: `${config.publicBaseUrl}/api/public/events/${req.voicemlSession.eventStreamToken}`,
             webhookUrl: `${config.publicBaseUrl}/api/public/voiceml/events/${req.voicemlSession.webhookId}`,
+        });
+    }));
+
+    // The browser authenticates to the connector first; the VoiceML signing
+    // secret stays in the sealed server-side session and never reaches it.
+    app.post('/api/voiceml/token', authenticate, route(async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        requireAgentSession(config, req.voicemlSession);
+        const credential = createAccessToken(rtcTokenOptions(req.voicemlSession, config.voicemlTokenTtlSeconds));
+        res.json({
+            ...credential,
+            identity: req.voicemlSession.identity,
+            iceServers: await resolveIceServers(),
         });
     }));
 

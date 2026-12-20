@@ -5,12 +5,24 @@ function env(overrides = {}) {
     return loadConfig(overrides);
 }
 
+function agent(overrides = {}) {
+    return {
+        accountSid: `AC${'1'.repeat(32)}`,
+        signingKeySid: `SK${'1'.repeat(32)}`,
+        signingKeySecret: 'test-signing-secret',
+        outgoingApplicationSid: `AP${'3'.repeat(32)}`,
+        accessKeySha256: 'a'.repeat(64),
+        ...overrides,
+    };
+}
+
 describe('server configuration', () => {
     it('defaults to safe values when nothing is set', () => {
         const config = env({});
         expect(config.host).toBe('127.0.0.1');
         expect(config.voicemlAllowedBaseUrls).toEqual(['https://voiceml.voicetel.com']);
         expect(config.voicemlAllowedAccountSids).toEqual([]);
+        expect(config.voicemlAgents.size).toBe(0);
         expect(config.recordingLinkSecret).toBeNull();
         expect(config.trustProxy).toBeNull();
         expect(config.scvOrgId).toBeNull();
@@ -41,6 +53,14 @@ describe('server configuration', () => {
         expect(env({ SESSION_MAX_ACTIVE: '25' }).sessionMaxActive).toBe(25);
     });
 
+    it('bounds RTC access-token lifetime to the platform maximum', () => {
+        expect(env({}).voicemlTokenTtlSeconds).toBe(3600);
+        expect(env({ VOICEML_TOKEN_TTL_SECONDS: '120' }).voicemlTokenTtlSeconds).toBe(120);
+        expect(() => env({ VOICEML_TOKEN_TTL_SECONDS: '60' })).toThrow('at least 120');
+        expect(() => env({ VOICEML_TOKEN_TTL_SECONDS: '0' })).toThrow('VOICEML_TOKEN_TTL_SECONDS');
+        expect(() => env({ VOICEML_TOKEN_TTL_SECONDS: '86401' })).toThrow('86400');
+    });
+
     it('reads the account allowlist and the pinned Salesforce side', () => {
         const config = env({
             VOICEML_ALLOWED_ACCOUNT_SIDS: ' AC11111111111111111111111111111111 , ACbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,,',
@@ -55,6 +75,20 @@ describe('server configuration', () => {
         expect(config.trustProxy).toBe(2);
     });
 
+    it('keeps agent authentication and RTC signing configuration server-side', () => {
+        const first = agent();
+        const second = agent({ signingKeySid: `SK${'2'.repeat(32)}`, accessKeySha256: 'b'.repeat(64) });
+        const config = env({ VOICEML_AGENTS: JSON.stringify({ agent1: first, agent2: second }) });
+        expect(config.voicemlAgents.get('agent1')).toEqual(first);
+        expect(config.voicemlAgents.get('agent2')).toEqual(second);
+        expect(() => env({ VOICEML_AGENTS: '[]' })).toThrow('VOICEML_AGENTS');
+        expect(() => env({ VOICEML_AGENTS: JSON.stringify({ 'not valid': first }) })).toThrow('VOICEML_AGENTS entry');
+        expect(() => env({ VOICEML_AGENTS: JSON.stringify({ agent1: first, agent2: agent({ accessKeySha256: 'b'.repeat(64) }) }) })).toThrow('distinct key per agent');
+        expect(() => env({ VOICEML_AGENTS: JSON.stringify({ agent1: first, agent2: agent({ signingKeySid: `SK${'2'.repeat(32)}` }) }) })).toThrow('distinct access key per agent');
+        expect(() => env({ VOICEML_AGENTS: JSON.stringify({ agent1: agent({ signingKeySecret: '' }) }) })).toThrow('signingKeySecret');
+        expect(() => env({ VOICEML_AGENTS: JSON.stringify({ agent1: agent({ accessKeySha256: 'not-a-hash' }) }) })).toThrow('accessKeySha256');
+    });
+
     it('validates the ICE servers offered to browsers', () => {
         expect(() => env({ ICE_SERVERS: '{"urls":"stun:x"}' })).toThrow('JSON array');
         expect(() => env({ ICE_SERVERS: '[{"urls":"ftp://x"}]' })).toThrow('stun: or turn:');
@@ -64,16 +98,12 @@ describe('server configuration', () => {
         const merged = env({ ICE_SERVERS: JSON.stringify(turn) }).iceServers;
         expect(merged.map((entry) => entry.urls)).toEqual([
             'stun:stun.l.google.com:19302',
-            'stun:stun1.l.google.com:19302',
-            'stun:stun2.l.google.com:19302',
-            'stun:stun3.l.google.com:19302',
-            'stun:stun4.l.google.com:19302',
             'stun:stun.cloudflare.com:3478',
             'turn:turn.example.com:3478',
         ]);
         expect(merged.at(-1)).toEqual(turn[0]);
-        // The default itself is Google (5) and Cloudflare STUN.
-        expect(env({}).iceServers.map((entry) => entry.urls)).toEqual(merged.slice(0, 6).map((entry) => entry.urls));
+        // Defaults come from the official RTC SDK, not a connector-owned list.
+        expect(env({}).iceServers.map((entry) => entry.urls)).toEqual(merged.slice(0, 2).map((entry) => entry.urls));
         expect(env({}).turn).toEqual({ ttlSeconds: 3600, cloudflare: null });
     });
 

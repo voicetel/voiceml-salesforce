@@ -43,6 +43,7 @@ export function makePhoneCall({
             additionalFields,
             swapEnabled: false,
             conferenceEnabled: false,
+            holdEnabled: false,
             addCallerEnabled: false,
             showAddCallerButton: false,
             showAddBlindTransferButton: false,

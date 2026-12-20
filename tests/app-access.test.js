@@ -1,12 +1,13 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, RateLimiter } from '../server/app.js';
 import { EventHub } from '../server/event-hub.js';
 import { HttpError } from '../server/http.js';
 import { SessionStore } from '../server/session-store.js';
-import { ACCOUNT_SID, appConfig, CALL_SID, RECORDING_SID, sessionCredentials, tenant, testState } from './helpers.js';
+import { ACCOUNT_SID, AGENT_ACCESS_KEY, agentCredentials, appConfig, CALL_SID, RECORDING_SID, sessionCredentials, signInCredentials, tenant, testState } from './helpers.js';
 
 const OTHER_ACCOUNT = 'ACbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
@@ -49,10 +50,10 @@ describe('connector access control', () => {
         baseUrl = `http://127.0.0.1:${server.address().port}`;
     }
 
-    const signIn = (accountSid = ACCOUNT_SID) => fetch(`${baseUrl}/api/public/session`, {
+    const signIn = (accountSid = ACCOUNT_SID, overrides = {}) => fetch(`${baseUrl}/api/public/session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...sessionCredentials(), accountSid }),
+        body: JSON.stringify({ ...signInCredentials(), accountSid, ...overrides }),
     });
     const authenticated = (path, options = {}) => fetch(`${baseUrl}${path}`, {
         ...options,
@@ -66,7 +67,10 @@ describe('connector access control', () => {
     });
 
     it('admits only allowlisted VoiceML accounts, before any credential is used', async () => {
-        await start({ voicemlAllowedAccountSids: [OTHER_ACCOUNT] });
+        await start({
+            voicemlAllowedAccountSids: [OTHER_ACCOUNT],
+            voicemlAgents: new Map([['agent1', { ...agentCredentials(), accountSid: OTHER_ACCOUNT }]]),
+        });
         const denied = await signIn();
         expect(denied.status).toBe(403);
         expect((await denied.json()).code).toBe('ACCOUNT_NOT_ALLOWED');
@@ -74,6 +78,66 @@ describe('connector access control', () => {
         const allowed = await signIn(OTHER_ACCOUNT);
         expect(allowed.status).toBe(201);
         expect(voicemlClient.validateCredentials).toHaveBeenCalledOnce();
+    });
+
+    it('authenticates the agent access key and ignores browser-supplied RTC signing material', async () => {
+        await start();
+        const unknown = await signIn(ACCOUNT_SID, { identity: 'agent2' });
+        expect(unknown.status).toBe(403);
+        expect((await unknown.json()).code).toBe('IDENTITY_NOT_ALLOWED');
+        const wrongKey = await signIn(ACCOUNT_SID, { agentAccessKey: 'wrong-agent-key' });
+        expect(wrongKey.status).toBe(403);
+        expect((await wrongKey.json()).code).toBe('AGENT_ACCESS_DENIED');
+        const wrongAccount = await signIn(OTHER_ACCOUNT);
+        expect(wrongAccount.status).toBe(403);
+        expect((await wrongAccount.json()).code).toBe('AGENT_ACCESS_DENIED');
+        expect(voicemlClient.validateCredentials).not.toHaveBeenCalled();
+
+        const response = await signIn(ACCOUNT_SID, {
+            signingKeySid: `SK${'9'.repeat(32)}`,
+            signingKeySecret: 'browser-must-not-choose-this',
+            outgoingApplicationSid: `AP${'9'.repeat(32)}`,
+        });
+        expect(response.status).toBe(201);
+        const created = await response.json();
+        const stored = await sessionStore.getByToken(created.sessionToken);
+        expect(stored.signingKeySid).toBe(agentCredentials().signingKeySid);
+        expect(stored.signingKeySecret).toBe(agentCredentials().signingKeySecret);
+        expect(stored.outgoingApplicationSid).toBe(agentCredentials().outgoingApplicationSid);
+        expect(JSON.stringify(created)).not.toContain(agentCredentials().signingKeySecret);
+    });
+
+    it('does not let one agent’s raw access key authenticate another identity', async () => {
+        const second = {
+            ...agentCredentials(),
+            signingKeySid: `SK${'4'.repeat(32)}`,
+            signingKeySecret: 'second-agent-signing-secret',
+            outgoingApplicationSid: `AP${'4'.repeat(32)}`,
+            accessKeySha256: createHash('sha256').update('second-agent-access-key').digest('hex'),
+        };
+        await start({ voicemlAgents: new Map([['agent1', agentCredentials()], ['agent2', second]]) });
+        const response = await signIn(ACCOUNT_SID, { identity: 'agent2', agentAccessKey: AGENT_ACCESS_KEY });
+        expect(response.status).toBe(403);
+        expect((await response.json()).code).toBe('AGENT_ACCESS_DENIED');
+        expect(voicemlClient.validateCredentials).not.toHaveBeenCalled();
+    });
+
+    it('refuses to mint RTC tokens after the server-side agent binding is removed', async () => {
+        const agents = new Map([['agent1', agentCredentials()]]);
+        await start({ voicemlAgents: agents });
+        agents.delete('agent1');
+        const response = await authenticated('/api/voiceml/token', { method: 'POST', body: '{}' });
+        expect(response.status).toBe(403);
+        expect((await response.json()).code).toBe('IDENTITY_NOT_ALLOWED');
+    });
+
+    it('requires a new login after agent credentials are rotated', async () => {
+        const agents = new Map([['agent1', agentCredentials()]]);
+        await start({ voicemlAgents: agents });
+        agents.set('agent1', { ...agentCredentials(), accessKeySha256: '0'.repeat(64) });
+        const response = await authenticated('/api/voiceml/token', { method: 'POST', body: '{}' });
+        expect(response.status).toBe(403);
+        expect((await response.json()).code).toBe('AGENT_CONFIGURATION_CHANGED');
     });
 
     it('caps live sessions and rate-limits sign-in attempts per client address', async () => {
@@ -135,7 +199,7 @@ describe('connector access control', () => {
         const signedIn = await fetch(`${baseUrl}/api/public/session`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(sessionCredentials()),
+            body: JSON.stringify(signInCredentials()),
         });
         const created = await signedIn.json();
         expect(created.iceServers).toEqual(iceServers);
@@ -143,6 +207,7 @@ describe('connector access control', () => {
             headers: { Authorization: `Bearer ${created.sessionToken}`, 'X-CSRF-Token': created.csrfToken },
         });
         expect(configured.status).toBe(200);
+        expect(configured.headers.get('cache-control')).toBe('no-store');
         expect(await configured.json()).toEqual({ iceServers, mediaMaxBytes: 1048576 });
     });
 
@@ -152,15 +217,11 @@ describe('connector access control', () => {
         const signedIn = await fetch(`${baseUrl}/api/public/session`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(sessionCredentials()),
+            body: JSON.stringify(signInCredentials()),
         });
         const { iceServers } = await signedIn.json();
         expect(iceServers.map((entry) => entry.urls)).toEqual([
             'stun:stun.l.google.com:19302',
-            'stun:stun1.l.google.com:19302',
-            'stun:stun2.l.google.com:19302',
-            'stun:stun3.l.google.com:19302',
-            'stun:stun4.l.google.com:19302',
             'stun:stun.cloudflare.com:3478',
         ]);
     });
@@ -201,7 +262,8 @@ describe('connector access control', () => {
         await start({ trustProxy: true, softphoneWssOrigins: ['wss://sip.example.com:8443'] });
         const response = await fetch(`${baseUrl}/api/health`);
         const csp = response.headers.get('content-security-policy');
-        expect(csp).toContain("connect-src 'self' https://connector.example.com wss://sip.example.com:8443;");
+        expect(csp).toContain("connect-src 'self' https://connector.example.com https://voiceml.voicetel.com wss://sip.example.com:8443;");
+        expect(csp).toContain("media-src 'self' blob: data:;");
         expect(csp).not.toContain('https:;');
         expect(csp).not.toMatch(/connect-src[^;]* https: /);
     });
@@ -251,7 +313,7 @@ describe('connector access control', () => {
         const signedIn = await fetch(`${baseUrl}/api/public/session`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(sessionCredentials()),
+            body: JSON.stringify(signInCredentials()),
         });
         expect(signedIn.status).toBe(201);
         const created = await signedIn.json();
