@@ -78,7 +78,14 @@ describe('server session and recording grants', () => {
         await expect(store.getByEventStream('unknown')).rejects.toMatchObject({ status: 403, code: 'EVENT_STREAM_INVALID' });
         await expect(store.getByWebhookId('unknown')).rejects.toMatchObject({ status: 404, code: 'WEBHOOK_NOT_FOUND' });
         await store.destroy(session.sessionToken);
-        await expect(store.getByWebhookId(session.webhookId)).rejects.toMatchObject({ status: 404 });
+        // The agent's callback route survives logout for late provider callbacks.
+        const route = await store.getByWebhookId(session.webhookId);
+        expect(route).toMatchObject({ callbackRoute: true, accountSid: session.accountSid, identity: session.identity });
+        expect(route.apiKey).toBe(sessionCredentials().apiKey);
+        const next = await store.create(sessionCredentials());
+        expect(next.webhookId).toBe(session.webhookId);
+        expect(next.eventStreamKey).toBe(session.eventStreamKey);
+        await expect(store.getByWebhookId('unknown')).rejects.toMatchObject({ status: 404 });
     });
 
     it('reuses a live grant and releases only what a logout should', async () => {

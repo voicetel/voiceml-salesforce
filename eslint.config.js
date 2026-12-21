@@ -3,7 +3,7 @@ import globals from 'globals';
 
 export default [
     {
-        ignores: ['dist/**', 'coverage/**', 'node_modules/**', 'force-app/main/default/staticresources/**'],
+        ignores: ['dist/**', 'coverage/**', 'node_modules/**', 'force-app/**'],
     },
     js.configs.recommended,
     {

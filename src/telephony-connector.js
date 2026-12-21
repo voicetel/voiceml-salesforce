@@ -33,7 +33,7 @@ export class VoiceMLTelephonyConnector extends TelephonyConnector {
     }
     getAudioDevices() { return this.sdk.getAudioDevices(); }
 
-    swap() { unsupported('Participant swapping', VOICE_ERROR_TYPE.CAN_NOT_SWAP_PARTICIPANTS); }
+    swap(callToHold, callToResume) { return this.sdk.swap(callToHold, callToResume); }
     conference() { unsupported('Ad hoc conferences', VOICE_ERROR_TYPE.CAN_NOT_CONFERENCE); }
     addParticipant() { unsupported('Adding participants', VOICE_ERROR_TYPE.CAN_NOT_ADD_PARTICIPANT); }
     superviseCall() { unsupported('Supervisor listen-in', VOICE_ERROR_TYPE.CAN_NOT_SUPERVISE_CALL); }

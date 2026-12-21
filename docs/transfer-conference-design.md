@@ -4,7 +4,7 @@
 
 ## Principle: the call graph lives on the platform, not in the browser
 
-The RTC SDK gives the browser one `Call` per leg. Its multi-call APIs can support call waiting, consult and swap when the transport supports them; this connector still handles one call at a time. The default transport reports transfer completion and three-way mixing as unsupported. The proposed transfer and conference design is **application-level**: the backend changes what the platform does with the customer's leg using REST and TwiML.
+The RTC SDK gives the browser one `Call` per leg. Its multi-call APIs support call waiting, additional calls, consult and swap when the transport supports them; the connector now exposes those capability-gated controls (see [the integration matrix](rtc-sdk-integration.md)). The default transport reports transfer completion and three-way mixing as unsupported. The proposed transfer and conference design is **application-level**: the backend changes what the platform does with the customer's leg using REST and TwiML.
 
 The browser never redirects calls itself. It asks the connector backend, which:
 

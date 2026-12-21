@@ -165,6 +165,24 @@ async function verify(page, config) {
             page = second;
             console.log('PASS: one Device per identity across tabs, with takeover when the first tab closes');
         }
+        // The console utility must control the already-registered Device and
+        // never create a second Device or read browser credentials.
+        const utility = await page.context().newPage();
+        utility.setDefaultTimeout(staging ? 60000 : 10000);
+        const utilityErrors = [];
+        utility.on('pageerror', error => utilityErrors.push(error.message));
+        if (!staging) await isolate(utility, origin);
+        const utilityResponse = await utility.goto(`${origin}/utility`);
+        assert(utilityResponse.ok() && utility.url() === `${origin}/utility`, 'Unexpected utility URL');
+        await utility.getByText('Connected to the VoiceML connector.').waitFor();
+        await utility.locator('#diagnose').click();
+        await utility.waitForFunction(() => {
+            const result = globalThis.document.getElementById('utility-result')?.textContent || '';
+            return result.includes('"permission"');
+        });
+        assert.deepEqual(utilityErrors, []);
+        await utility.close();
+        console.log('PASS: console utility controls the existing Device without a second registration');
         const [logout] = await Promise.all([page.waitForResponse(endpoint('session/logout')), page.locator('#logout').click()]);
         assert(logout.ok());
         await page.locator('#dial:disabled').waitFor();

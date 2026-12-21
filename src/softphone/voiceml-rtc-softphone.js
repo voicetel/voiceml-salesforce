@@ -106,6 +106,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         setTimer = (callback, milliseconds) => setTimeout(callback, milliseconds),
         clearTimer = (timer) => clearTimeout(timer),
         tabLock = new TabLock(),
+        textMessageHandler = null,
     } = {}) {
         super();
         if (typeof tokenProvider !== 'function') {
@@ -113,6 +114,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         }
         this.configuration = configuration;
         this.tokenProvider = tokenProvider;
+        this.textMessageHandler = textMessageHandler;
         this.Device = deviceClass;
         this.crypto = crypto;
         this.tokenRefreshMs = tokenRefreshMs;
@@ -162,6 +164,32 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
 
     get iceServers() {
         return this.#iceServers;
+    }
+
+    get capabilities() {
+        const raw = this.#committedDevice?.capabilities || {};
+        const supported = (name) => Boolean(raw[name]?.supported);
+        return {
+            hold: supported('hold'),
+            multiCall: supported('multiCall'),
+            callWaiting: supported('callWaiting'),
+            swap: supported('swap'),
+            consult: supported('consult'),
+            cancelConsult: supported('cancelConsult'),
+            deviceHandoff: supported('deviceHandoff'),
+            mediaHandoff: supported('mediaHandoff'),
+            completeTransfer: supported('completeTransfer'),
+            threeWay: supported('threeWay'),
+            reasons: Object.fromEntries(Object.entries(raw).map(([name, value]) => [name, value?.reason || null])),
+        };
+    }
+
+    get meetingCapabilities() {
+        const meeting = this.#committedDevice?.meeting;
+        if (!meeting?.capabilities) {
+            return { video: { status: 'unsupported', reason: 'Meeting media is not available' } };
+        }
+        return meeting.capabilities();
     }
 
     // The account the committed Device's token was minted for.
@@ -290,6 +318,15 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             }
             this.#deviceTokenProviders.set(device, tokenProvider);
             this.#device = device;
+            // Register the text handler before register() so texts queued by the
+            // platform arrive after a reconnect. A handler that rejects leaves
+            // the text with the platform for redelivery.
+            if (device.messages?.isSupported) {
+                if (this.textMessageHandler) {
+                    device.messages.setHandler((message) => this.textMessageHandler(message));
+                }
+                device.messages.on?.('receipt', (receipt) => this.emit('text-receipt', receipt));
+            }
             // Salesforce's own dialpad plays DTMF tones. The SDK still sends the
             // digits; only its duplicate local tones are disabled.
             device.audio?.digits(false);
@@ -388,6 +425,16 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 }
                 throw new Error('VoiceML Device lost registration during sign-in');
             }
+            // Opt-in system/headset controls route through the adapter's call
+            // state instead of reaching into the SDK's private Call fields.
+            try {
+                device.audio?.hardwareControls?.setHandlers?.({
+                    onToggleMute: (muted) => this.emit('hardware-mute', { muted }),
+                    onHangUp: () => this.emit('hardware-hangup'),
+                });
+            } catch {
+                // Hardware controls are optional; audio calls still work.
+            }
             committed = true;
             return true;
         } finally {
@@ -457,6 +504,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         });
         device.on('destroyed', () => {
             if (this.#committedDevice !== device) return;
+            try { device.audio?.hardwareControls?.clear?.(); } catch { /* ignore teardown */ }
             this.ready = false;
             this.#committedDevice = null;
             if (this.#device === device) {
@@ -605,6 +653,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         this.#identity = null;
         this.#accountSid = null;
         if (device) {
+            try { device.audio?.hardwareControls?.clear?.(); } catch { /* ignore teardown */ }
             this.#clearTokenRetry(device);
             this.#tokenRefreshes.delete(device);
             this.#deviceTokenProviders.delete(device);
@@ -649,13 +698,50 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         };
     }
 
-    async dial({ destination, callerId, vendorCallKey }) {
+    async dial({ destination, callerId, vendorCallKey, additional = false }) {
         const device = this.#committedDevice;
         const generation = this.#generation;
         if (!this.ready || !device) {
             throw new Error('VoiceML softphone is not registered');
         }
-        const call = await device.connect({
+        const options = {
+            params: {
+                To: destination,
+                ...(callerId ? { From: callerId } : {}),
+                ...(vendorCallKey ? { VendorCallKey: vendorCallKey } : {}),
+            },
+            ...this.#callOptions(),
+        };
+        let call;
+        if (additional) {
+            if (typeof device.connectAdditional !== 'function') {
+                throw Object.assign(new Error('The RTC transport does not support additional calls'), { code: 'CONTROL_UNSUPPORTED' });
+            }
+            const result = await device.connectAdditional(options);
+            if (result?.status !== 'ok' || !result.value) {
+                throw Object.assign(new Error(result?.reason || 'Additional call is not supported'), { code: 'CONTROL_UNSUPPORTED' });
+            }
+            call = result.value;
+        } else {
+            call = await device.connect(options);
+        }
+        if (generation !== this.#generation || this.#committedDevice !== device) {
+            call.disconnect();
+            throw new Error('VoiceML session changed while the call was being set up');
+        }
+        const record = this.#trackCall(call, 'outbound');
+        this.#replayCurrentState(record);
+        this.#emitCallStates();
+        return { sessionId: record.sessionId, providerCallId: record.providerCallId };
+    }
+
+    async consult(sessionId, { destination, callerId, vendorCallKey }) {
+        const device = this.#committedDevice;
+        const original = this.#session(sessionId);
+        if (!device?.consult) {
+            throw Object.assign(new Error('Consult is not supported by the RTC transport'), { code: 'CONTROL_UNSUPPORTED' });
+        }
+        const result = await device.consult(original.call, {
             params: {
                 To: destination,
                 ...(callerId ? { From: callerId } : {}),
@@ -663,12 +749,12 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             },
             ...this.#callOptions(),
         });
-        if (generation !== this.#generation || this.#committedDevice !== device) {
-            call.disconnect();
-            throw new Error('VoiceML session changed while the call was being set up');
+        if (result?.status !== 'ok' || !result.value) {
+            throw Object.assign(new Error(result?.reason || 'Consult is not supported'), { code: 'CONTROL_UNSUPPORTED' });
         }
-        const record = this.#trackCall(call, 'outbound');
+        const record = this.#trackCall(result.value, 'outbound');
         this.#replayCurrentState(record);
+        this.#emitCallStates();
         return { sessionId: record.sessionId, providerCallId: record.providerCallId };
     }
 
@@ -738,6 +824,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             providerCallId: record.providerCallId,
         });
         this.#settleAccept(record, null);
+        this.#emitCallStates();
     }
 
     #finish(record) {
@@ -759,6 +846,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         this.#syncProviderCallId(record);
         record.finished = true;
         this.sessions.delete(record.sessionId);
+        this.#emitCallStates();
         if (!record.established) {
             this.#settleAccept(record, record.failure || new Error('VoiceML call ended before it was accepted'));
         }
@@ -797,13 +885,24 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         const accepted = new Promise((resolve, reject) => {
             record.acceptWaiters.push({ resolve, reject });
         });
+        const device = this.#committedDevice;
+        const otherActive = [...this.sessions.values()].some((other) => other !== record && !other.finished
+            && ['open', 'connecting', 'ringing'].includes(other.call.status?.()));
         try {
-            await record.call.accept(this.#callOptions());
+            if (otherActive && record.call.status?.() === 'pending' && typeof device?.answerWaiting === 'function') {
+                const result = await device.answerWaiting(record.call, this.#callOptions());
+                if (result?.status !== 'ok') {
+                    throw Object.assign(new Error(result?.reason || 'Call waiting is not supported'), { code: 'CONTROL_UNSUPPORTED' });
+                }
+            } else {
+                await record.call.accept(this.#callOptions());
+            }
         } catch (error) {
             record.failure ||= error;
             this.#settleAccept(record, error);
             throw error;
         }
+        this.#emitCallStates();
         this.#replayCurrentState(record);
         return accepted;
     }
@@ -838,8 +937,123 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         return call.isOnHold();
     }
 
+    async swap(sessionId) {
+        const { call } = this.#session(sessionId);
+        const device = this.#committedDevice;
+        if (!device?.swapCall) {
+            throw Object.assign(new Error('Call swapping is not supported by the RTC transport'), { code: 'CONTROL_UNSUPPORTED' });
+        }
+        const result = await device.swapCall(call);
+        if (result?.status !== 'ok') {
+            throw Object.assign(new Error(result?.reason || 'Call swapping is not supported'), { code: 'CONTROL_UNSUPPORTED' });
+        }
+        return this.#emitCallStates();
+    }
+
+    async cancelConsult(sessionId) {
+        const { call } = this.#session(sessionId);
+        const device = this.#committedDevice;
+        if (!device?.cancelConsult) {
+            throw Object.assign(new Error('Cancelling a consultation is not supported by the RTC transport'), { code: 'CONTROL_UNSUPPORTED' });
+        }
+        const result = await device.cancelConsult(call);
+        if (result?.status !== 'ok') {
+            throw Object.assign(new Error(result?.reason || 'Cancelling a consultation is not supported'), { code: 'CONTROL_UNSUPPORTED' });
+        }
+        this.#emitCallStates();
+        return true;
+    }
+
+    // Snapshot every live SDK call's hold state for Salesforce and utility consumers.
+    #emitCallStates() {
+        const states = [...this.sessions.values()].map((record) => ({
+            sessionId: record.sessionId,
+            status: record.call.status?.() || null,
+            onHold: Boolean(record.call.isOnHold?.()),
+            established: record.established,
+        }));
+        this.emit('call-state', { states });
+        return states;
+    }
+
     async sendDigits(sessionId, digits) {
         this.#session(sessionId).call.sendDigits(digits);
+    }
+
+    async getAudioDiagnostics(options = {}) {
+        const audio = this.#committedDevice?.audio;
+        if (!audio?.runDiagnostics) {
+            throw new Error('Audio diagnostics are not supported by this browser');
+        }
+        return audio.runDiagnostics(options);
+    }
+
+    async testMicrophone(options = {}) {
+        const audio = this.#committedDevice?.audio;
+        if (!audio?.testMicrophone) {
+            throw new Error('Microphone test is not supported by this browser');
+        }
+        return audio.testMicrophone(options);
+    }
+
+    async testOutput(options = {}) {
+        const audio = this.#committedDevice?.audio;
+        if (!audio?.testOutput) {
+            throw new Error('Speaker test is not supported by this browser');
+        }
+        return audio.testOutput(options);
+    }
+
+    async startVideo(sessionId) {
+        const { call } = this.#session(sessionId);
+        const meeting = this.#committedDevice?.meeting;
+        if (!meeting?.startVideo) {
+            return { status: 'unsupported', reason: 'Video is not supported by this browser or transport' };
+        }
+        return meeting.startVideo(call);
+    }
+
+    async stopVideo(sessionId) {
+        const record = sessionId ? this.#session(sessionId) : null;
+        const meeting = this.#committedDevice?.meeting;
+        if (!meeting?.stopVideo) {
+            return { status: 'unsupported', reason: 'Video is not supported by this browser or transport' };
+        }
+        return meeting.stopVideo(record?.call);
+    }
+
+    getMedia(sessionId) {
+        const { call } = this.#session(sessionId);
+        return {
+            localVideo: call.getLocalStream?.() || null,
+            remoteVideo: call.getRemoteStream?.() || null,
+            videoTracks: call.getLocalStream?.()?.getVideoTracks?.().length || 0,
+        };
+    }
+
+    setTextHandler(handler) {
+        this.textMessageHandler = handler;
+    }
+
+    async sendText(to, text, options = {}) {
+        const messages = this.#committedDevice?.messages;
+        if (!messages?.isSupported || !messages.send) {
+            throw Object.assign(new Error('Text messaging is not supported by the RTC transport'), { code: 'CONTROL_UNSUPPORTED' });
+        }
+        return messages.send(to, text, options);
+    }
+
+    async markTextRead(message) {
+        this.#committedDevice?.messages?.markRead?.(message);
+    }
+
+    async getRtcCapabilities() {
+        return {
+            ...this.capabilities,
+            meeting: this.meetingCapabilities,
+            hardwareControls: this.#committedDevice?.audio?.hardwareControls?.capabilities || {},
+            audio: this.#committedDevice?.audio?.capabilities || {},
+        };
     }
 
     async setSpeakerDevice(deviceId) {

@@ -297,10 +297,13 @@ export function loadConfig(env = process.env) {
         // Seals everything the state database stores. Unset is refused at startup.
         stateEncryptionKey: encryptionKeySetting(env.STATE_ENCRYPTION_KEY),
         sessionTtlSeconds: positiveInteger(env.SESSION_TTL_SECONDS, 28800, 'SESSION_TTL_SECONDS'),
+        callbackRouteTtlSeconds: positiveInteger(env.CALLBACK_ROUTE_TTL_SECONDS, 30 * 86400, 'CALLBACK_ROUTE_TTL_SECONDS'),
         sessionMaxActive: positiveInteger(env.SESSION_MAX_ACTIVE, 1000, 'SESSION_MAX_ACTIVE'),
+        operatorApiToken: env.OPERATOR_API_TOKEN || null,
         sessionRateLimitPerMinute: positiveInteger(env.SESSION_RATE_LIMIT_PER_MINUTE, 30, 'SESSION_RATE_LIMIT_PER_MINUTE'),
         voicemlTokenTtlSeconds: rtcTokenTtl(env.VOICEML_TOKEN_TTL_SECONDS),
         requestTimeoutMs: positiveInteger(env.REQUEST_TIMEOUT_MS, 12000, 'REQUEST_TIMEOUT_MS'),
+        rtcMessageTimeoutMs: positiveInteger(env.RTC_MESSAGE_TIMEOUT_MS, 15000, 'RTC_MESSAGE_TIMEOUT_MS'),
         syncMaxPages: positiveInteger(env.MESSAGE_SYNC_MAX_PAGES, 20, 'MESSAGE_SYNC_MAX_PAGES'),
         maintenanceIntervalMs: positiveInteger(env.MAINTENANCE_INTERVAL_MS, 600000, 'MAINTENANCE_INTERVAL_MS'),
         iceServers: iceServers(env.ICE_SERVERS),

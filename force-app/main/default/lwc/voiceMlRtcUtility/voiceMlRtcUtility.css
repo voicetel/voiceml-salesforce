@@ -1,0 +1,11 @@
+.utility-frame {
+    width: 100%;
+    min-height: 640px;
+    border: 0;
+    background: #ffffff;
+}
+
+.utility-message {
+    padding: 1rem;
+    color: #3a3a3a;
+}

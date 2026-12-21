@@ -95,11 +95,74 @@ export class VoiceMLSdk {
             softphone.on('recording', (event) => this.#runEvent(() => this.handleRecording(event))),
             softphone.on('error', (event) => this.handleSoftphoneError(event)),
             softphone.on('unregistered', () => this.handleUnregistered()),
+            softphone.on('call-state', (event) => this.#syncHoldStates(event)),
+            softphone.on('hardware-mute', (event) => this.#runEvent(() => this.#handleHardwareMute(event))),
+            softphone.on('hardware-hangup', () => this.#runEvent(() => this.#handleHardwareHangup())),
+            softphone.on('rtc-message-send', (event) => this.#runEvent(() => this.handleRtcMessageSend(event))),
+            softphone.on('text-receipt', (receipt) => this.#runEvent(() => this.handleTextReceipt(receipt))),
         ];
+    }
+
+    async handleRtcMessageSend(event) {
+        try {
+            const sent = await this.softphone.sendText(event.to, event.text, { id: event.id });
+            await this.api.rtcMessageResult?.(event.commandId, { ok: true, id: sent.id, to: sent.to });
+        } catch (error) {
+            await this.api.rtcMessageResult?.(event.commandId, {
+                ok: false,
+                error: error?.message || 'RTC text send failed',
+                code: error?.code || 'RTC_SEND_FAILED',
+            }).catch(() => {});
+            throw error;
+        }
+    }
+
+    async handleTextReceipt(receipt) {
+        await this.api.rtcInboundReceipt?.(receipt);
     }
 
     #runEvent(handler) {
         return handler().catch((error) => this.reportError(error));
+    }
+
+    #syncHoldStates(event = {}) {
+        for (const state of event.states || []) {
+            const record = this.#recordBySession(state.sessionId);
+            if (!record || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
+                continue;
+            }
+            const onHold = Boolean(state.onHold);
+            if (record.phoneCall.callInfo.isOnHold === onHold) {
+                continue;
+            }
+            record.phoneCall.callInfo.isOnHold = onHold;
+            this.#emit({
+                eventType: Constants.VOICE_EVENT_TYPE.HOLD_TOGGLE,
+                payload: new HoldToggleResult({
+                    calls: [record.phoneCall],
+                    isCustomerOnHold: onHold,
+                    isCallMerged: false,
+                }),
+            });
+        }
+    }
+
+    async #handleHardwareMute({ muted }) {
+        const record = [...this.calls.values()].find((item) => item.phoneCall.state === Constants.CALL_STATE.CONNECTED
+            && !item.phoneCall.callInfo.isOnHold);
+        if (!record) {
+            return;
+        }
+        const result = muted ? await this.mute(record.phoneCall) : await this.unmute(record.phoneCall);
+        this.#emit({ eventType: Constants.VOICE_EVENT_TYPE.MUTE_TOGGLE, payload: result });
+    }
+
+    async #handleHardwareHangup() {
+        const record = [...this.calls.values()].find((item) => item.phoneCall.state !== Constants.CALL_STATE.ENDED
+            && !item.phoneCall.callInfo.isOnHold);
+        if (record) {
+            await this.endCall(record.phoneCall);
+        }
     }
 
     // TURN credentials expire (an hour by default) long before an agent
@@ -485,18 +548,19 @@ export class VoiceMLSdk {
     }
 
     getVoiceCapabilities() {
+        const controls = this.softphone.capabilities || {};
         return new VoiceCapabilitiesResult({
             hasMute: true,
             hasRecord: true,
             hasMerge: false,
-            hasSwap: false,
+            hasSwap: Boolean(controls.swap),
             hasBlindTransfer: false,
             hasSignedRecordingUrl: true,
             supportsMos: false,
             hasSupervisorListenIn: false,
             hasSupervisorBargeIn: false,
             hasPhoneBook: false,
-            canConsult: false,
+            canConsult: Boolean(controls.consult),
             hasGetExternalSpeakerDeviceSetting: Boolean(this.softphone.getSpeakerDevice),
             hasSetExternalSpeakerDeviceSetting: Boolean(this.softphone.setSpeakerDevice),
             hasGetExternalMicrophoneDeviceSetting: Boolean(this.softphone.getMicrophoneDevice),
@@ -635,7 +699,13 @@ export class VoiceMLSdk {
 
     async dial(contact, dialOptions = {}) {
         requireCondition(this.ready, 'VoiceML agent is not initialized', Constants.VOICE_ERROR_TYPE.AGENT_NOT_INITIALIZED);
-        requireCondition(activePhoneCalls(this.calls).length === 0, 'Agent already has an active call', Constants.VOICE_ERROR_TYPE.AGENT_AT_MAXIMUM_CAPACITY);
+        const active = activePhoneCalls(this.calls);
+        const additional = active.length > 0;
+        if (additional) {
+            const controls = this.softphone.capabilities || {};
+            const allConnected = active.every((call) => call.state === Constants.CALL_STATE.CONNECTED);
+            requireCondition(active.length < 2 && allConnected && controls.multiCall, 'Agent already has an active call', Constants.VOICE_ERROR_TYPE.AGENT_AT_MAXIMUM_CAPACITY);
+        }
         const destination = normalizeDestination(contact);
         const callType = dialOptions.isCallback ? Constants.CALL_TYPE.DIALED_CALLBACK : Constants.CALL_TYPE.OUTBOUND;
         const record = this.#newRecord(callType, destination, null, contact.additionalFields);
@@ -644,6 +714,34 @@ export class VoiceMLSdk {
             const voiceCall = this.tenant ? await this.api.createVoiceCall(this.tenant, this.#voiceCallPayload(record, 'Outbound')) : null;
             record.phoneCall.callAttributes.voiceCallId = voiceCall?.voiceCallId;
             const session = await this.softphone.dial({
+                destination,
+                callerId: this.agent.callerId,
+                vendorCallKey: record.callId,
+                additional,
+            });
+            this.#bindSession(record, session.sessionId, session.providerCallId);
+            return new CallResult({ call: record.phoneCall });
+        } catch (error) {
+            record.suppressProviderHangup = true;
+            await this.finalizeCall(record, TERMINAL_REASON);
+            throw error;
+        }
+    }
+
+    async consult(call, contact) {
+        requireCondition(this.ready, 'VoiceML agent is not initialized', Constants.VOICE_ERROR_TYPE.AGENT_NOT_INITIALIZED);
+        const original = this.#record(call);
+        const controls = this.softphone.capabilities || {};
+        requireCondition(original.phoneCall.state === Constants.CALL_STATE.CONNECTED
+            && activePhoneCalls(this.calls).length < 2 && controls.consult,
+        'Consults are not available for this call', Constants.VOICE_ERROR_TYPE.CAN_NOT_SWAP_PARTICIPANTS);
+        const destination = normalizeDestination(contact);
+        const record = this.#newRecord(Constants.CALL_TYPE.CONSULT, destination, null, contact.additionalFields);
+        try {
+            await this.#refreshIceServers();
+            const voiceCall = this.tenant ? await this.api.createVoiceCall(this.tenant, this.#voiceCallPayload(record, 'Outbound')) : null;
+            record.phoneCall.callAttributes.voiceCallId = voiceCall?.voiceCallId;
+            const session = await this.softphone.consult(original.sessionId, {
                 destination,
                 callerId: this.agent.callerId,
                 vendorCallKey: record.callId,
@@ -657,11 +755,37 @@ export class VoiceMLSdk {
         }
     }
 
+    async cancelConsult(call) {
+        const record = this.#record(call);
+        await this.softphone.cancelConsult(record.sessionId);
+        await this.finalizeCall(record, TERMINAL_REASON);
+        return new GenericResult({ success: true });
+    }
+
+    async swap(callToHold, callToResume) {
+        const holdRecord = this.#record(callToHold);
+        const resumeRecord = this.#record(callToResume || callToHold);
+        const controls = this.softphone.capabilities || {};
+        requireCondition(controls.swap, 'Call swapping is not supported by this transport', Constants.VOICE_ERROR_TYPE.CAN_NOT_SWAP_PARTICIPANTS);
+        await this.softphone.swap(resumeRecord.sessionId);
+        return new HoldToggleResult({
+            calls: [...new Set([holdRecord.phoneCall, resumeRecord.phoneCall])],
+            isCustomerOnHold: false,
+            isCallMerged: false,
+        });
+    }
+
     async handleIncoming(event) {
         requireCondition(this.ready, 'VoiceML agent is not initialized', Constants.VOICE_ERROR_TYPE.AGENT_NOT_INITIALIZED);
-        if (activePhoneCalls(this.calls).length > 0) {
-            await this.softphone.decline(event.sessionId, 486);
-            return;
+        const active = activePhoneCalls(this.calls);
+        if (active.length > 0) {
+            const controls = this.softphone.capabilities || {};
+            const canWait = active.length < 2 && controls.callWaiting
+                && active.every((call) => call.state === Constants.CALL_STATE.CONNECTED);
+            if (!canWait) {
+                await this.softphone.decline(event.sessionId, 486);
+                return;
+            }
         }
         const record = this.#newRecord(Constants.CALL_TYPE.INBOUND, event.from, event.providerCallId, event.additionalFields);
         record.accountSid = event.accountSid || null;
@@ -856,6 +980,40 @@ export class VoiceMLSdk {
 
     async resume(call) {
         return this.#setHeld(call, false);
+    }
+
+    async getAudioDiagnostics(options = {}) {
+        return this.softphone.getAudioDiagnostics(options);
+    }
+
+    async testMicrophone(options = {}) {
+        return this.softphone.testMicrophone(options);
+    }
+
+    async testOutput(options = {}) {
+        return this.softphone.testOutput(options);
+    }
+
+    async startVideo(call) {
+        const record = this.#record(call);
+        return this.softphone.startVideo(record.sessionId);
+    }
+
+    async stopVideo(call) {
+        const record = call ? this.#record(call) : null;
+        return this.softphone.stopVideo(record?.sessionId);
+    }
+
+    getMedia(call) {
+        const record = this.#record(call);
+        return this.softphone.getMedia(record.sessionId);
+    }
+
+    async getRtcCapabilities() {
+        return this.softphone.getRtcCapabilities?.() || {
+            ...(this.softphone.capabilities || {}),
+            meeting: this.softphone.meetingCapabilities || {},
+        };
     }
 
     async #setHeld(call, onHold) {

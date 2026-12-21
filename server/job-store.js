@@ -2,18 +2,20 @@
 // expired too by then.
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_JOBS = 500;
+const DEFAULT_FAILED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // Work the connector owes to Salesforce, kept in the state database so it
 // survives a restart. A job is identified by what it is for, so a duplicate
 // delivery joins the job already recorded instead of adding a second one.
 export class JobStore {
-    constructor({ state, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, maxJobs = DEFAULT_MAX_JOBS } = {}) {
+    constructor({ state, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, failedTtlMs = DEFAULT_FAILED_TTL_MS, maxJobs = DEFAULT_MAX_JOBS } = {}) {
         if (!state) {
             throw new Error('JobStore needs the state database');
         }
         this.state = state;
         this.now = now;
         this.ttlMs = ttlMs;
+        this.failedTtlMs = failedTtlMs;
         this.maxJobs = maxJobs;
     }
 
@@ -22,9 +24,28 @@ export class JobStore {
     async enqueue({ id, kind, orderKey = null, state = 'queued', value, runAt = this.now() }) {
         const time = this.now();
         return this.state.transaction(async () => {
-            const pending = (await this.state.get('SELECT COUNT(*) AS count FROM jobs WHERE expires_at > ?', time)).count;
+            const pending = (await this.state.get(
+                "SELECT COUNT(*) AS count FROM jobs WHERE state IN ('queued', 'running', 'parked') AND expires_at > ?",
+                time,
+            )).count;
             if (pending >= this.maxJobs) {
-                return { created: false, full: true };
+                // Preserve the rejected work for an operator instead of dropping
+                // it silently. It does not consume a live queue slot.
+                const recorded = await this.state.run(
+                    `INSERT INTO jobs (id, kind, order_key, state, value, attempts, run_at, created_at, expires_at, position, error_value, failed_at)
+                     VALUES (?, ?, ?, 'failed', ?, 0, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+                    id,
+                    kind,
+                    orderKey,
+                    this.state.seal(value),
+                    runAt,
+                    time,
+                    time + this.failedTtlMs,
+                    await this.state.counter('job'),
+                    this.state.seal({ code: 'QUEUE_FULL', status: 503 }),
+                    time,
+                );
+                return { created: recorded.changes === 1, full: true, failed: true };
             }
             const recorded = await this.state.run(
                 `INSERT INTO jobs (id, kind, order_key, state, value, attempts, run_at, created_at, expires_at, position)
@@ -81,6 +102,69 @@ export class JobStore {
         await this.state.run('DELETE FROM jobs WHERE id = ?', id);
     }
 
+    async fail(id, attempts, error) {
+        const time = this.now();
+        const details = {
+            code: typeof error?.code === 'string' ? error.code : 'JOB_FAILED',
+            status: Number.isInteger(error?.status) ? error.status : null,
+        };
+        await this.state.run(
+            "UPDATE jobs SET state = 'failed', attempts = ?, error_value = ?, failed_at = ?, expires_at = ? WHERE id = ?",
+            attempts,
+            this.state.seal(details),
+            time,
+            time + this.failedTtlMs,
+            id,
+        );
+    }
+
+    async failedCount() {
+        return (await this.state.get("SELECT COUNT(*) AS count FROM jobs WHERE state = 'failed' AND expires_at > ?", this.now())).count;
+    }
+
+    async listFailed({ limit = 100 } = {}) {
+        const rows = await this.state.all(
+            "SELECT id, kind, order_key, attempts, created_at, failed_at, error_value FROM jobs WHERE state = 'failed' AND expires_at > ? ORDER BY failed_at DESC, position DESC LIMIT ?",
+            this.now(),
+            Math.max(1, Math.min(Number(limit) || 100, 500)),
+        );
+        return rows.map((row) => {
+            const error = row.error_value ? this.state.open(row.error_value) : {};
+            return {
+                id: row.id,
+                kind: row.kind,
+                orderKey: row.order_key,
+                attempts: row.attempts,
+                createdAt: row.created_at,
+                failedAt: row.failed_at,
+                errorCode: error.code || 'JOB_FAILED',
+                errorStatus: error.status ?? null,
+            };
+        });
+    }
+
+    // Replays only a terminal failed job. A second click races the state
+    // transition and gets a conflict rather than queueing a duplicate.
+    async replay(id) {
+        const time = this.now();
+        return this.state.transaction(async () => {
+            const row = await this.state.get('SELECT state FROM jobs WHERE id = ? AND expires_at > ?', id, time);
+            if (!row) {
+                return 'missing';
+            }
+            if (row.state !== 'failed') {
+                return 'conflict';
+            }
+            const changed = await this.state.run(
+                "UPDATE jobs SET state = 'queued', attempts = 0, error_value = NULL, failed_at = NULL, run_at = ?, expires_at = ? WHERE id = ? AND state = 'failed'",
+                time,
+                time + this.ttlMs,
+                id,
+            );
+            return changed.changes === 1 ? 'queued' : 'conflict';
+        });
+    }
+
     // Leaves the job queued for a later attempt. It keeps its place in order.
     async retry(id, attempts, runAt) {
         await this.state.run("UPDATE jobs SET state = 'queued', attempts = ?, run_at = ? WHERE id = ?", attempts, runAt, id);
@@ -107,6 +191,12 @@ export class JobStore {
     // an agent, not for the connector.
     async pendingCount() {
         return (await this.state.get("SELECT COUNT(*) AS count FROM jobs WHERE state IN ('queued', 'running') AND expires_at > ?", this.now())).count;
+    }
+
+    async counts() {
+        const time = this.now();
+        const rows = await this.state.all('SELECT state, COUNT(*) AS count FROM jobs WHERE expires_at > ? GROUP BY state', time);
+        return Object.fromEntries(rows.map((row) => [row.state, row.count]));
     }
 
     async count(state) {

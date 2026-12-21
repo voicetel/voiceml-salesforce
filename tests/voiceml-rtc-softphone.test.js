@@ -43,6 +43,8 @@ class FakeCall extends FakeEmitter {
         this.hold = vi.fn(async held => { this.held = held; });
         this.isOnHold = () => this.held;
         this.sendDigits = vi.fn();
+        this.getLocalStream = vi.fn(() => ({ getVideoTracks: () => [{ kind: 'video' }] }));
+        this.getRemoteStream = vi.fn(() => ({ getVideoTracks: () => [{ kind: 'video' }] }));
     }
 
     status() {
@@ -88,7 +90,50 @@ class FakeDevice extends FakeEmitter {
             inputDevice: null,
             setInputDevice: vi.fn(async (id) => { this.audio.inputDevice = { deviceId: id }; }),
             unsetInputDevice: vi.fn(async () => { this.audio.inputDevice = null; }),
+            capabilities: { mediaSession: 'supported', microphoneActivity: 'supported' },
+            hardwareControls: {
+                setHandlers: vi.fn(() => ({ status: 'supported', actions: ['togglemicrophone', 'hangup'], unsupported: [] })),
+                clear: vi.fn(),
+                capabilities: { mediaSession: 'supported', microphoneActivity: 'supported' },
+            },
+            runDiagnostics: vi.fn(async () => ({ capabilities: {}, permission: { state: 'prompt' }, devices: {}, muted: false })),
+            testMicrophone: vi.fn(async () => ({ status: 'completed', detected: true })),
+            testOutput: vi.fn(async () => ({ status: 'completed', device: 'default' })),
         };
+        this.capabilities = {
+            hold: { supported: true },
+            multiCall: { supported: true },
+            callWaiting: { supported: true },
+            swap: { supported: true },
+            consult: { supported: true },
+            cancelConsult: { supported: true },
+        };
+        this.messages = {
+            isSupported: true,
+            setHandler: vi.fn(),
+            on: vi.fn((event, listener) => { if (event === 'receipt') this.receiptListener = listener; return () => {}; }),
+            send: vi.fn(async (to, _text, options) => ({ id: options?.id || 'out-1', to })),
+            markRead: vi.fn(),
+        };
+        this.meeting = {
+            capabilities: vi.fn(() => ({ video: { status: 'supported' } })),
+            startVideo: vi.fn(async () => ({ status: 'supported' })),
+            stopVideo: vi.fn(async () => ({ status: 'supported' })),
+        };
+        this.connectAdditional = vi.fn(async () => {
+            const call = new FakeCall();
+            this.calls.push(call);
+            this.additional = call;
+            return { status: 'ok', value: call };
+        });
+        this.swapCall = vi.fn(async () => ({ status: 'ok' }));
+        this.consult = vi.fn(async () => {
+            const call = new FakeCall();
+            this.calls.push(call);
+            this.consulted = call;
+            return { status: 'ok', value: call };
+        });
+        this.cancelConsult = vi.fn(async () => ({ status: 'ok' }));
         this.register = vi.fn(async () => {
             this.state = 'registered';
             this.identity = 'agent1';
@@ -779,6 +824,94 @@ describe('official VoiceML RTC softphone adapter', () => {
         softphone.device.incoming(own);
         expect(own.reject).not.toHaveBeenCalled();
         expect(incoming.mock.calls[0][0].accountSid).toBe('ac11111111111111111111111111111111');
+    });
+
+    it('adds a second call, swaps, consults and cancels through the SDK controls', async () => {
+        await softphone.start();
+        const first = await softphone.dial({ destination: CUSTOMER_NUMBER });
+        softphone.device.outgoing.open();
+        const second = await softphone.dial({ destination: CUSTOMER_NUMBER, additional: true });
+        expect(softphone.device.connect).toHaveBeenCalledOnce();
+        expect(softphone.device.connectAdditional).toHaveBeenCalledWith(expect.objectContaining({ params: expect.objectContaining({ To: CUSTOMER_NUMBER }) }));
+        const states = [];
+        softphone.on('call-state', (event) => states.push(event.states));
+        await softphone.swap(second.sessionId);
+        expect(softphone.device.swapCall).toHaveBeenCalledWith(softphone.device.additional);
+        expect(states.at(-1)).toEqual(expect.arrayContaining([expect.objectContaining({ sessionId: second.sessionId })]));
+        const consult = await softphone.consult(first.sessionId, { destination: '+18025550199' });
+        expect(softphone.device.consult).toHaveBeenCalledWith(softphone.device.outgoing, expect.objectContaining({ params: expect.objectContaining({ To: '+18025550199' }) }));
+        expect(consult.sessionId).toBeTruthy();
+        await softphone.cancelConsult(consult.sessionId);
+        expect(softphone.device.cancelConsult).toHaveBeenCalledWith(softphone.device.consulted);
+    });
+
+    it('answers a waiting call through answerWaiting when another call is active', async () => {
+        await softphone.start();
+        await softphone.dial({ destination: CUSTOMER_NUMBER });
+        softphone.device.outgoing.open();
+        const waiting = new FakeCall({ status: 'pending', parameters: { From: '+18025550122', CallSid: CALL_SID } });
+        softphone.device.incoming(waiting); // device incoming returns call, track as session via adapter event
+        // The adapter tracks the pending call; find its session ID from the incoming event.
+        const incoming = [];
+        softphone.on('incoming', (event) => incoming.push(event));
+        // Emit again through a fresh call and capture its ID.
+        const second = new FakeCall({ status: 'pending', parameters: { From: '+18025550122', CallSid: CALL_SID } });
+        softphone.device.incoming(second);
+        const pendingEvent = incoming.at(-1);
+        softphone.device.answerWaiting = vi.fn(async () => {
+            second.open();
+            return { status: 'ok', value: second };
+        });
+        await softphone.accept(pendingEvent.sessionId);
+        expect(softphone.device.answerWaiting).toHaveBeenCalledWith(second, expect.any(Object));
+    });
+
+    it('exposes diagnostics, video/media and hardware control lifecycle', async () => {
+        await softphone.start();
+        const hardware = softphone.device.audio.hardwareControls;
+        expect(hardware.setHandlers).toHaveBeenCalledOnce();
+        const handlers = hardware.setHandlers.mock.calls[0][0];
+        const muted = vi.fn();
+        const hungUp = vi.fn();
+        softphone.on('hardware-mute', muted);
+        softphone.on('hardware-hangup', hungUp);
+        handlers.onToggleMute(true);
+        handlers.onHangUp();
+        expect(muted).toHaveBeenCalledWith({ muted: true });
+        expect(hungUp).toHaveBeenCalledOnce();
+        await expect(softphone.getAudioDiagnostics({ testOutput: true })).resolves.toMatchObject({ permission: { state: 'prompt' } });
+        await expect(softphone.testMicrophone()).resolves.toMatchObject({ status: 'completed' });
+        await expect(softphone.testOutput()).resolves.toMatchObject({ status: 'completed' });
+        const { sessionId } = await softphone.dial({ destination: CUSTOMER_NUMBER });
+        await expect(softphone.startVideo(sessionId)).resolves.toEqual({ status: 'supported' });
+        await expect(softphone.stopVideo(sessionId)).resolves.toEqual({ status: 'supported' });
+        expect(softphone.getMedia(sessionId).videoTracks).toBe(1);
+        await softphone.stop();
+        expect(hardware.clear).toHaveBeenCalled();
+    });
+
+    it('registers the RTC text handler before registration, sends texts and emits receipts', async () => {
+        const textMessageHandler = vi.fn(async () => {});
+        const extended = new VoiceMLRtcSoftphone({
+            configuration: { identity: 'agent1', callerId: CALLER_ID },
+            tokenProvider,
+            deviceClass: FakeDevice,
+            crypto: { randomUUID: () => `rtc-${++id}` },
+            textMessageHandler,
+        });
+        const receipt = vi.fn();
+        extended.on('text-receipt', receipt);
+        await extended.start();
+        expect(extended.device.messages.setHandler).toHaveBeenCalledOnce();
+        const registeredHandler = extended.device.messages.setHandler.mock.calls[0][0];
+        await registeredHandler({ id: 'in-1', from: 'sip:agent', text: 'Hello' });
+        expect(textMessageHandler).toHaveBeenCalledWith({ id: 'in-1', from: 'sip:agent', text: 'Hello' });
+        extended.device.receiptListener({ id: 'out-1', status: 'delivered' });
+        expect(receipt).toHaveBeenCalledWith({ id: 'out-1', status: 'delivered' });
+        await expect(extended.sendText('+18025550191', 'Reply', { id: 'out-1' })).resolves.toEqual({ id: 'out-1', to: '+18025550191' });
+        await extended.markTextRead({ id: 'in-1', from: 'sip:agent', wantsReadReceipt: true });
+        expect(extended.device.messages.markRead).toHaveBeenCalled();
+        await extended.stop();
     });
 
     describe('one Device per identity across tabs', () => {

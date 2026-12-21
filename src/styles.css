@@ -34,6 +34,8 @@ button:hover:not(:disabled) { background: #0c53d4; }
 .dial-row, .call-controls { display: flex; gap: 8px; margin-top: 10px; }
 .dial-row input { flex: 1; }
 .call-controls { flex-wrap: wrap; }
+#video-panel { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+#video-panel video { width: 100%; max-height: 220px; background: #111; border-radius: 4px; }
 .call-controls button { background: #35445e; }
 .standalone { margin-top: 20px; }
 #remote-audio { display: none; }

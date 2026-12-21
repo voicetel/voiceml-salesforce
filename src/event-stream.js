@@ -17,7 +17,7 @@ export class VoiceMLEventStream {
         this.source.addEventListener('voiceml', (message) => {
             try {
                 const event = JSON.parse(message.data);
-                if (event?.type && ['recording', 'transcription', 'message', 'message-status'].includes(event.type)) {
+                if (event?.type && ['recording', 'transcription', 'message', 'message-status', 'rtc-message-send'].includes(event.type)) {
                     this.softphone.emit(event.type, event);
                 }
             } catch (error) {

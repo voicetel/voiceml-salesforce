@@ -13,6 +13,7 @@ import { HttpError, requireFields, requireSid } from './http.js';
 import { MediaService, mediaResponseHeaders } from './media-service.js';
 import { createRecordingLink, verifyRecordingLink } from './recording-links.js';
 import { FileReplayStore } from './replay-store.js';
+import { RtcMessageRouter } from './rtc-message-router.js';
 import { ScvClient, VOICE_CALL_UPDATE_FIELDS } from './scv-client.js';
 import { SfdcMessageBridge } from './sfdc-message-bridge.js';
 import { SfdcMessagingClient } from './sfdc-messaging-client.js';
@@ -124,6 +125,10 @@ function requireAgentSession(config, session) {
 // Viewable media is either an upload this connector stored itself, looked up by
 // its link and never by anything the caller claims, or media on the account's
 // own VoiceML origin.
+function streamKeyFor(session) {
+    return session?.eventStreamKey || session?.eventStreamToken;
+}
+
 async function presentMessage(mediaService, sessionStore, sessionToken, session, message) {
     const media = await Promise.all((message.media || []).map(async (item) => {
         let allowed = Boolean(item.sourceUrl && await mediaService.originalUpload(item.sourceUrl));
@@ -289,7 +294,7 @@ export function createApp({
     if (!state) {
         throw new Error('state is required');
     }
-    sessionStore ||= new SessionStore({ state, ttlSeconds: config.sessionTtlSeconds });
+    sessionStore ||= new SessionStore({ state, ttlSeconds: config.sessionTtlSeconds, callbackRouteTtlSeconds: config.callbackRouteTtlSeconds });
     scvClient ||= new ScvClient({
         fetchImpl,
         privateKey: config.scvPrivateKey,
@@ -317,6 +322,7 @@ export function createApp({
     });
     const app = express();
     app.disable('x-powered-by');
+    app.locals.rtcMessageRouter = new RtcMessageRouter({ eventHub, timeoutMs: config.rtcMessageTimeoutMs });
     if (config.trustProxy !== null && config.trustProxy !== undefined && config.trustProxy !== false) {
         try {
             app.set('trust proxy', config.trustProxy);
@@ -368,6 +374,7 @@ export function createApp({
             state,
             conversationStore,
             eventHub,
+            rtcMessageRouter: app.locals.rtcMessageRouter,
             channelAddressIdentifier: config.sfdcMessaging.channelAddressIdentifier,
             allowedAccountSid: config.sfdcMessaging.allowedAccountSid,
             publicBaseUrl: config.publicBaseUrl,
@@ -399,6 +406,21 @@ export function createApp({
         callCenterName: config.scvCallCenterName,
     }).filter(([, value]) => value));
     const tenantFor = (supplied) => ({ ...(supplied || {}), ...pinnedTenant });
+    const requireOperator = (req, res, next) => {
+        const expected = config.operatorApiToken;
+        if (!expected) {
+            next(new HttpError(503, 'Operator API is disabled until OPERATOR_API_TOKEN is configured', { code: 'OPERATOR_API_DISABLED' }));
+            return;
+        }
+        const supplied = /^Bearer (.+)$/.exec(req.get('authorization') || '')?.[1] || '';
+        const expectedBytes = Buffer.from(expected);
+        const suppliedBytes = Buffer.from(supplied);
+        if (expectedBytes.length !== suppliedBytes.length || !timingSafeEqual(expectedBytes, suppliedBytes)) {
+            next(new HttpError(401, 'Operator authentication is required', { code: 'OPERATOR_AUTH_REQUIRED' }));
+            return;
+        }
+        next();
+    };
     const appStartedAt = sessionStore.now();
     // The telephony-integration key signs for whatever org a request names, so
     // SCRT calls run only where the deployment fixed or allowlisted the org.
@@ -440,6 +462,7 @@ export function createApp({
     };
     const csp = contentSecurityPolicy(config);
     app.locals.eventHub = eventHub;
+    app.locals.conversationStore = conversationStore;
     app.locals.state = state;
     // Work recorded before a restart, and replies that were waiting for an
     // agent, resume now.
@@ -547,6 +570,7 @@ export function createApp({
         const created = await sessionStore.create(session);
         bridgeRemembers(created.sessionToken);
         const { eventStreamToken, webhookId, ...publicSession } = created;
+        delete publicSession.eventStreamKey;
         res.status(201).json({
             ...publicSession,
             iceServers: await resolveIceServers(),
@@ -599,6 +623,7 @@ export function createApp({
     }));
 
     app.post('/api/session/logout', authenticate, route(async (req, res) => {
+        await app.locals.rtcMessageRouter?.close(req.voicemlSession);
         await eventHub.closeSession(req.voicemlSession);
         // The session's threads and queued forwarding go with it; a Salesforce
         // reply that was to be sent from it waits for another agent.
@@ -635,9 +660,9 @@ export function createApp({
         let recorded = null;
         await state.transaction(async () => {
             if (event.type === 'message') {
-                await conversationStore.upsert(session.eventStreamToken, event);
+                await conversationStore.upsert(streamKeyFor(session), event);
             } else if (event.type === 'message-status') {
-                await conversationStore.applyStatus(session.eventStreamToken, event);
+                await conversationStore.applyStatus(streamKeyFor(session), event);
             }
             if (retained) {
                 recorded = await eventHub.record(session, event);
@@ -662,10 +687,92 @@ export function createApp({
     });
     const syncMaxPages = config.syncMaxPages > 0 ? config.syncMaxPages : 20;
 
+    app.post('/api/rtc/messages/inbound', authenticate, route(async (req, res) => {
+        const message = req.body || {};
+        if (typeof message.id !== 'string' || !message.id || message.id.length > 512
+            || typeof message.from !== 'string' || !message.from || message.from.length > 512
+            || typeof message.text !== 'string' || message.text.length > 8000) {
+            throw new HttpError(400, 'RTC text message is invalid', { code: 'INVALID_RTC_MESSAGE' });
+        }
+        const streamKey = streamKeyFor(req.voicemlSession);
+        const sid = `RT${createHash('sha256').update(`${message.from}|${message.id}`).digest('hex').slice(0, 32)}`;
+        const sender = typeof message.sender === 'string' && message.sender ? message.sender : message.from;
+        const channelAddress = config.sfdcMessaging?.channelAddressIdentifier || req.voicemlSession.identity;
+        const timestamp = Number.isFinite(Date.parse(message.sentAt)) ? new Date(message.sentAt).toISOString() : new Date().toISOString();
+        const event = {
+            type: 'message',
+            sid,
+            direction: 'inbound',
+            status: 'received',
+            from: sender,
+            to: channelAddress,
+            body: message.text,
+            transport: 'rtc',
+            replyAddress: message.from,
+            rtcRef: message.id,
+            wantsReadReceipt: Boolean(message.wantsReadReceipt),
+            num_segments: 1,
+            num_media: 0,
+            media: [],
+            date_created: timestamp,
+            date_updated: timestamp,
+        };
+        let recorded = null;
+        await state.transaction(async () => {
+            await conversationStore.upsert(streamKey, event);
+            await conversationStore.linkRtcMessage(streamKey, message.id, sid, 'inbound');
+            recorded = await eventHub.record(req.voicemlSession, event);
+            await app.locals.sfdcMessageBridge?.record(req.voicemlSession, event);
+        });
+        if (recorded) {
+            eventHub.deliver(req.voicemlSession, event, recorded.seq);
+        }
+        res.status(204).end();
+        if (app.locals.sfdcMessageBridge) {
+            inBackground('forward an RTC text', () => app.locals.sfdcMessageBridge.resume(req.voicemlSession));
+        }
+    }));
+
+    app.post('/api/rtc/messages/receipt', authenticate, route(async (req, res) => {
+        const input = req.body || {};
+        const status = String(input.status || '').toLowerCase();
+        if (typeof input.id !== 'string' || !input.id || !['sent', 'delivered', 'read', 'failed'].includes(status)) {
+            throw new HttpError(400, 'RTC text receipt is invalid', { code: 'INVALID_RTC_RECEIPT' });
+        }
+        const streamKey = streamKeyFor(req.voicemlSession);
+        const reference = await conversationStore.rtcMessage(streamKey, input.id);
+        if (!reference) {
+            res.status(202).end();
+            return;
+        }
+        const event = {
+            type: 'message-status',
+            sid: reference.sid,
+            status,
+            transport: 'rtc',
+            date_updated: new Date().toISOString(),
+        };
+        let recorded = null;
+        await state.transaction(async () => {
+            await conversationStore.applyStatus(streamKey, event);
+            recorded = await eventHub.record(req.voicemlSession, event);
+            await app.locals.sfdcMessageBridge?.record(req.voicemlSession, event);
+        });
+        eventHub.deliver(req.voicemlSession, event, recorded?.seq ?? null);
+        res.status(204).end();
+        if (app.locals.sfdcMessageBridge) {
+            inBackground('acknowledge an RTC text receipt', () => app.locals.sfdcMessageBridge.resume(req.voicemlSession));
+        }
+    }));
+
+    app.post('/api/rtc/messages/:commandId/result', authenticate, route(async (req, res) => {
+        res.json(app.locals.rtcMessageRouter.complete(req.voicemlSession, req.params.commandId, req.body || {}));
+    }));
+
     app.get('/api/messages/conversations', authenticate, route(async (req, res) => {
         const requested = Number.parseInt(req.query.limit, 10);
         const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 500) : 50;
-        const stored = await conversationStore.list(req.voicemlSession.eventStreamToken, { limit });
+        const stored = await conversationStore.list(streamKeyFor(req.voicemlSession), { limit });
         const conversations = await Promise.all(stored.map(async (conversation) => ({
             ...conversation,
             messages: await Promise.all(conversation.messages.map((message) => presentMessage(mediaService, sessionStore, req.voicemlSessionToken, req.voicemlSession, message))),
@@ -687,7 +794,7 @@ export function createApp({
         const pageSize = Number.isInteger(req.body?.pageSize) && req.body.pageSize > 0 && req.body.pageSize <= 100
             ? req.body.pageSize
             : undefined;
-        const streamToken = req.voicemlSession.eventStreamToken;
+        const streamToken = streamKeyFor(req.voicemlSession);
         let page = cursor?.page ?? 0;
         let pageToken = cursor?.pageToken;
         let complete = false;
@@ -766,7 +873,7 @@ export function createApp({
         if (!req.body.Body && mediaUrls.length === 0) {
             throw new HttpError(400, 'Body or at least one MediaUrl is required', { code: 'MESSAGE_CONTENT_REQUIRED' });
         }
-        await conversationStore.assertCanSend(req.voicemlSession.eventStreamToken, req.body.From, req.body.To);
+        await conversationStore.assertCanSend(streamKeyFor(req.voicemlSession), req.body.From, req.body.To);
         // Only the message itself is forwarded. Delivery receipts always come
         // back to this connector, whatever the request asked for.
         const created = await voicemlClient.createMessage(req.voicemlSession, {
@@ -785,7 +892,7 @@ export function createApp({
                 ? { sid: upload.sid, source_url: url, content_type: upload.content_type, filename: upload.filename }
                 : { source_url: url };
         }));
-        const message = await conversationStore.upsert(req.voicemlSession.eventStreamToken, {
+        const message = await conversationStore.upsert(streamKeyFor(req.voicemlSession), {
             ...created,
             direction: 'outbound-api',
             media,
@@ -794,7 +901,7 @@ export function createApp({
     }));
 
     app.get('/api/messages/:sid', authenticate, route(async (req, res) => {
-        const message = await conversationStore.get(req.voicemlSession.eventStreamToken, req.params.sid);
+        const message = await conversationStore.get(streamKeyFor(req.voicemlSession), req.params.sid);
         if (!message) {
             res.status(404).json({ message: 'Message not found', code: 'MESSAGE_NOT_FOUND' });
             return;
@@ -1002,6 +1109,32 @@ export function createApp({
         res.json(await voicemlClient.setSipDomainRecording(req.voicemlSession, req.params.domainSid, req.body));
     }));
 
+    app.get('/api/admin/jobs', requireOperator, route(async (req, res) => {
+        const bridge = app.locals.sfdcMessageBridge;
+        if (!bridge) {
+            throw new HttpError(503, 'Salesforce messaging bridge is not enabled', { code: 'SFDC_MESSAGING_DISABLED' });
+        }
+        res.json({
+            jobs: await bridge.failedJobs({ limit: req.query.limit }),
+            counts: await bridge.counts(),
+        });
+    }));
+
+    app.post('/api/admin/jobs/:id/replay', requireOperator, route(async (req, res) => {
+        const bridge = app.locals.sfdcMessageBridge;
+        if (!bridge) {
+            throw new HttpError(503, 'Salesforce messaging bridge is not enabled', { code: 'SFDC_MESSAGING_DISABLED' });
+        }
+        const result = await bridge.replayFailed(req.params.id);
+        if (result === 'missing') {
+            throw new HttpError(404, 'Forwarding job was not found', { code: 'JOB_NOT_FOUND' });
+        }
+        if (result === 'conflict') {
+            throw new HttpError(409, 'Only a failed forwarding job can be replayed', { code: 'JOB_NOT_REPLAYABLE' });
+        }
+        res.json({ success: true, id: req.params.id, state: 'queued' });
+    }));
+
     app.use('/api', (req, res) => {
         res.status(404).json({ message: 'API route not found', code: 'NOT_FOUND' });
     });
@@ -1036,6 +1169,7 @@ export function createApp({
         app.get('/', (req, res) => res.sendFile(path.join(config.distDirectory, 'index.html')));
         app.get('/login', (req, res) => res.sendFile(path.join(config.distDirectory, 'login.html')));
         app.get('/messages', (req, res) => res.sendFile(path.join(config.distDirectory, 'messages.html')));
+        app.get('/utility', (req, res) => res.sendFile(path.join(config.distDirectory, 'utility.html')));
     }
 
     // Drops what nothing references any more: sessions that expired without a

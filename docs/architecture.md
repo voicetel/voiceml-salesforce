@@ -121,7 +121,7 @@ The adapter reads the actual `Call.parameters.CallSid` when the SDK exposes it a
 ## Outbound flow
 
 1. Salesforce sends `DIAL` to the base SDK.
-2. The adapter validates E.164 and single-call capacity.
+2. The adapter validates E.164 and the capability-gated call capacity (one call unless the SDK transport supports multi-call).
 3. It creates the SCRT Voice Call with `initiationMethod=Outbound` and a new `vendorCallKey`.
 4. It refreshes authenticated ICE configuration, obtains/uses the short-lived RTC token, and calls the official SDK’s `Device.connect()` with `To`, `From`, and `VendorCallKey`. The token runs the server-fixed outgoing TwiML application; the application must handle the case-sensitive parameters deliberately, including explicit caller-ID handling for `From`.
 5. The adapter tracks the returned `Call` under a local session ID. It captures the real `Call.parameters.CallSid` when available after connect/ringing/accept; that value may initially be `null`. Provider events use the real Call SID once identified, while local controls continue to use the adapter session ID.
@@ -166,7 +166,7 @@ The base SDK publishes command-originated `CALL_CONNECTED`/`HANGUP`; the adapter
 - `transcription-content` creates a final SCRT message with a stable `CallSid:Track:SequenceId` message ID.
 - Interim events go to `realtimeConversationEvents`, avoiding duplicate final transcript rows.
 - Transcripts are matched on the agent's own call leg, so `inbound_track` (audio received from that leg's participant) maps to `HUMAN_AGENT` and `outbound_track` to `END_USER`, unless the provider supplies a sender type.
-- A final transcript, recording, message or receipt is written to the session's event log before the connector attempts browser delivery. The log keeps at most 1,000 events per session and deduplicates callbacks while the original entry is retained.
+- A final transcript, recording, message or receipt is written to the durable agent route's event log before the connector attempts browser delivery. The log keeps at most 1,000 events per route and deduplicates callbacks while the original entry is retained.
 - On reconnect, `Last-Event-ID` lets the browser request retained events after its last received ID. A fresh page has no cursor and starts from the position last written by the server. The server does not have an acknowledgement that the browser's handler or the subsequent Salesforce request succeeded. Callbacks sent while the server is unavailable depend on provider retries.
 - Interim events are delivered live and not kept: a partial transcript is of no use once the moment has passed.
 - Call-SID/callback correlation is only as reliable as the live VoiceML/TwiML configuration; automated adapter tests do not prove a particular tenant’s recording or transcription behavior.
@@ -184,6 +184,12 @@ Messaging uses a separate control plane from voice:
 - `SfdcPubSubClient` loads the topic/schema, subscribes with the configured receive limit, tops its flow-control window back up after each batch, and resumes after the last replay id when it resubscribes with backoff. It unwraps the CloudEvent envelope's `Payload` and decodes it whether it arrives as bytes or as a nested record, and closes on shutdown. Each event is settled as soon as the bridge has recorded it, and the replay id up to which every event has settled is written to `SFDC_PUB_SUB_REPLAY_FILE`; a restart resumes after it, and Pub/Sub is not asked for a recorded reply again. A reply that is still being retried, or that waits for an agent to sign in, is held in the state database and sent from there. A stored position Salesforce refuses (Salesforce documents `INVALID_ARGUMENT` with a replay-id error code for a corrupted id or one outside retention) is cleared from disk and the subscription resumes at the latest event. If the replay directory is not writable at startup, that is logged once and the subscription continues without restart recovery.
 
 `sent`, `failed`, `delivered`, and `undelivered` are delivery states, not inbound content. Only `delivered` triggers an acknowledgement to Salesforce. The bridge can drop work at queue capacity or after retry exhaustion; see [background forwarding](messaging.md#background-forwarding). Read receipts are never synthesized for SMS.
+
+## Durable callback routes and job recovery
+
+Each account + agent identity gets a durable callback route (`callback_routes`) with a stable webhook ID and event stream key. Re-signing in reuses that route and updates the sealed tenant credentials; logout, session expiry and restart do not invalidate a signed callback while `CALLBACK_ROUTE_TTL_SECONDS` remains. The browser's event-stream token is still session-scoped, while the event log is keyed by the durable route stream. Events arriving while no browser stream is open are retained (newest 1,000) and delivered on the next connection. Expired routes and their logs are swept.
+
+The Salesforce messaging bridge keeps exhausted or queue-full forwarding jobs as `failed` rows with a sealed error code/status (never message bodies). `GET /api/admin/jobs` lists safe metadata and counts for an operator bearer token (`OPERATOR_API_TOKEN`); `POST /api/admin/jobs/:id/replay` transitions only a failed job back to queued, so repeated clicks cannot duplicate an in-flight HTTP request. Replay still relies on the existing per-effect `seen` markers; ambiguous upstream outcomes remain an operator concern.
 
 ## Durable state
 

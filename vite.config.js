@@ -8,6 +8,7 @@ export default defineConfig({
                 connector: new URL('./index.html', import.meta.url).pathname,
                 login: new URL('./login.html', import.meta.url).pathname,
                 messages: new URL('./messages.html', import.meta.url).pathname,
+                utility: new URL('./utility.html', import.meta.url).pathname,
             },
         },
     },

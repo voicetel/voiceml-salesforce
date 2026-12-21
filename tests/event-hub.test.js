@@ -153,12 +153,12 @@ describe('VoiceML event hub', () => {
     it('keeps the log of a live session and drops the log of a stream nobody owns', async () => {
         const hub = new EventHub({ state });
         const session = await new SessionStore({ state }).create(sessionCredentials());
-        await hub.publish({ eventStreamToken: session.eventStreamToken }, { type: 'recording', recordingSid: 'RE1' });
+        await hub.publish(session, { type: 'recording', recordingSid: 'RE1' });
         await hub.publish({ eventStreamToken: 'dead' }, { type: 'recording' });
         expect((await state.sweep()).streams).toBe(1);
         expect(await state.all('SELECT COUNT(*) AS count FROM events')).toEqual([{ count: 1 }]);
         const res = response();
-        await hub.register({ eventStreamToken: session.eventStreamToken }, res);
+        await hub.register(session, res);
         await hub.closeAll();
         expect(res.end).toHaveBeenCalledOnce();
         expect(hub.streams.size).toBe(0);

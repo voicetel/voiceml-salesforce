@@ -33,7 +33,7 @@ describe('Salesforce messaging bridge: agent replies', () => {
             conversationIdentifier: 'conv-1',
             direction: 'outbound-api',
         });
-        const thread = (await h.conversationStore.list(h.session.eventStreamToken))[0].messages;
+        const thread = (await h.conversationStore.list(h.session.eventStreamKey))[0].messages;
         expect(thread.map((message) => [message.direction, message.media.length])).toEqual([['outbound-api', 1]]);
         expect(h.eventHub.publish).toHaveBeenCalledWith(
             expect.objectContaining({ eventStreamToken: h.session.eventStreamToken }),
@@ -189,7 +189,7 @@ describe('Salesforce messaging bridge: agent replies', () => {
 
     it('applies the opt-out check to Salesforce replies', async () => {
         await h.bridge.remember(h.session.sessionToken, h.session);
-        await h.conversationStore.upsert(h.session.eventStreamToken, {
+        await h.conversationStore.upsert(h.session.eventStreamKey, {
             sid: 'SMcccccccccccccccccccccccccccccccc',
             direction: 'inbound',
             from: CUSTOMER_NUMBER,

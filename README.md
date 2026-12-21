@@ -4,7 +4,7 @@
 
 This repository connects Salesforce Omni-Channel and Service Cloud Messaging to VoiceML without Twilio Flex, TaskRouter, or Salesforce’s simulated telephony demo. Agents work in Salesforce’s standard softphone and messaging UIs, or the included standalone conversation UI. Browser voice signalling and WebRTC media are owned by the official [`@voicetel.com/voiceml-rtc`][rtc-sdk] `Device`/`Call` SDK and travel directly between the agent’s browser and VoiceML; Express does not proxy SIP signalling or WebRTC media. SMS/MMS uses VoiceML’s Twilio-compatible Messages API and signed event callbacks.
 
-![Version](https://img.shields.io/badge/version-0.3.1-blue)
+![Version](https://img.shields.io/badge/version-0.4.0-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A522.13-blue)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause-green)
 ![Tests](https://img.shields.io/badge/tests-run%20npm%20test-blue)
@@ -204,19 +204,19 @@ The adapter captures the actual `Call.parameters.CallSid` after connect/ringing/
 
 Read these before deploying:
 
-- The connector handles one call at a time per agent. Salesforce transfer, consult, swap, ad hoc conference, supervisor listen/barge and MOS reporting are unavailable. The [RTC SDK][rtc-sdk]'s newer multi-call, video, headset hardware and device messaging APIs are not wired into this connector. The separate messaging integration covers SMS/MMS; connector-side queue administration and WhatsApp/RCS are out of scope. See the [transfer and conference design](docs/transfer-conference-design.md).
+- The connector supports capability-gated multi-call controls: additional calls, call waiting, swap and consult/cancel when the installed SDK transport reports them; the Salesforce console utility exposes consult, audio diagnostics, video and RTC text utilities. Transfer, ad hoc conference, supervisor listen/barge and MOS reporting remain unavailable or require live provider validation; explicit device handoff is not exposed because it needs a second registered Device for the same identity. See the [RTC SDK integration matrix](docs/rtc-sdk-integration.md) and [transfer and conference design](docs/transfer-conference-design.md). Connector-side queue administration and WhatsApp/RCS are out of scope.
 - The connector requires a valid HMAC on recording, transcription and messaging callbacks. Signed Message StatusCallbacks still need a live delivery-receipt test with a real test number.
 - Hold music depends on the VoiceML platform configuration. Verify hold and resumed audio on the actual call route before rollout.
 - Recording controls and callback correlation depend on the actual VoiceML/TwiML call path and the real Call SID. Optional SIP-domain recording REST helpers are not browser signalling and do not prove direct-device recording or transcription behavior; validate those workflows live.
 - Deploy **one connector process**. SQLite holds persistent state; each process holds its own live event streams. Shared-file or load-balanced multi-replica operation is unsupported.
-- The Salesforce messaging bridge queues up to 500 unexpired jobs. It can acknowledge a webhook or settle a Pub/Sub event even when the queue is full and the associated forwarding job is dropped. Permanent failures and jobs that exhaust retries are logged and dropped without notifying Salesforce. Pending jobs expire after one day. There is no dead-letter queue or exactly-once guarantee.
-- Event replay is limited to the newest **1,000 retained events per session**. Browser reconnects can replay events after `Last-Event-ID`; a fresh page uses the server's last-written cursor. The connector deduplicates callbacks while their event is retained, but a write to the browser stream is not an acknowledgement that Salesforce processed it.
+- The Salesforce messaging bridge allows 500 live unexpired jobs. Queue-full rejections and jobs that exhaust retries are retained for 7 days as failed jobs (`GET /api/admin/jobs`) instead of being silently dropped; an operator with `OPERATOR_API_TOKEN` can replay a failed job with `POST /api/admin/jobs/:id/replay`. Failed jobs still do not automatically notify Salesforce, and replay is guarded against duplicate in-flight requests but is not a guarantee of exactly-once provider sends after an ambiguous outcome. Pending jobs expire after one day.
+- Event replay is limited to the newest **1,000 retained events per durable agent route**. Browser reconnects can replay events after `Last-Event-ID`; a fresh page uses the server's last-written cursor. The connector deduplicates callbacks while their event is retained, but a write to the browser stream is not an acknowledgement that Salesforce processed it.
 - Interim transcript events are delivered live only. A partial result that arrives while the agent is disconnected is not kept.
 - In-place rotation of `STATE_ENCRYPTION_KEY` is unsupported. The database requires its original key. Starting with a fresh database signs agents out and leaves their old state and queued jobs behind. Keep the database on persistent storage and back it up.
-- The maintenance sweep runs every 10 minutes by default (`MAINTENANCE_INTERVAL_MS`). It removes expired state and removes uploads past `MEDIA_RETENTION_SECONDS` once their grants have expired. An issued carrier media link survives logout until it expires.
+- The maintenance sweep runs every 10 minutes by default (`MAINTENANCE_INTERVAL_MS`). It removes expired state, expired durable callback routes and uploads past `MEDIA_RETENTION_SECONDS` once their grants have expired. An issued carrier media link survives logout until it expires.
 - When Web Locks are available, only one Device registers per identity in the same browser storage partition. A second tab with a saved session can take over after the first releases the lock; a fresh sign-in is rejected while the lock is held. Separate profiles, machines and standalone versus Salesforce contexts do not coordinate. Browsers without Web Locks run without this guard.
 - The connector does not resume a live call across a browser reload or close. It requests a browser warning for active calls via `closeProtection`. A later Salesforce registration attempts to mark eligible orphaned Voice Call records inactive; [cleanup is best-effort](docs/architecture.md#tab-ownership-and-orphaned-voice-calls) and does not send a hangup to the customer leg.
-- `npm run agents` manages the connector's agent file and access keys. Create signing keys and TwiML applications in VoiceML. The connector generates a new callback URL at sign-in; VoiceML must use the current session's URL. Logout or expiry invalidates it, so delayed recording, transcription or delivery callbacks can fail.
+- `npm run agents` manages the connector's agent file and access keys. Create signing keys and TwiML applications in VoiceML. The callback URL is stable per agent identity and account for `CALLBACK_ROUTE_TTL_SECONDS` (30 days by default), so one URL can be configured once per agent's VoiceML application. It is still sensitive and scoped to that agent.
 - Agent-configuration removal or rotation blocks subsequent RTC token mints; it does **not** revoke an already-issued JWT or active call. When immediate invalidation is required, revoke the signing key at VoiceML and end active calls rather than relying on the connector's reauthentication check.
 - TURN is not bundled. [RTC SDK][rtc-sdk] `0.6.0` defaults to public Google and Cloudflare STUN. For restrictive networks, configure a relay with `TURN_CLOUDFLARE_*` or `ICE_SERVERS`. Refreshed ICE settings are passed when dialing or answering; they do not update media settings for a call already in progress.
 - Salesforce scratch-org validation, live VoiceML/TwiML parameter and caller-ID behavior, Call SID/callback correlation, and live Voice Call recording/transcript rendering require access to actual services and have not been run by `npm test`.
@@ -350,6 +350,9 @@ All settings are environment variables. `.env` is loaded only by `server/index.j
 | `TURN_CLOUDFLARE_KEY_ID` / `TURN_CLOUDFLARE_API_TOKEN` | unset | Cloudflare TURN key. When both are set, the connector generates short-lived Cloudflare TURN credentials server-side |
 | `TURN_CREDENTIAL_TTL_SECONDS` | `3600` | Lifetime requested for generated TURN credentials; cached server-side until shortly before expiry. The browser refreshes authenticated ICE configuration and the adapter passes the current list per call through `rtcConfiguration` on dial/accept, so an agent session (8 hours by default) does not rely on login-time credentials. A provider that fails is skipped (STUN still works) and retried after a backoff |
 | `SESSION_TTL_SECONDS` | `28800` | Agent session lifetime (8 hours) |
+| `CALLBACK_ROUTE_TTL_SECONDS` | `2592000` | How long an agent's stable VoiceML callback URL and sealed tenant credentials remain usable across logout, expiry or restart (30 days). The URL changes only when this route expires or the agent is removed. |
+| `OPERATOR_API_TOKEN` | unset | Bearer token for `GET /api/admin/jobs` and `POST /api/admin/jobs/:id/replay`. Leave unset to disable the operator API. Use a high-entropy secret from your secret manager. |
+| `RTC_MESSAGE_TIMEOUT_MS` | `15000` | How long a Salesforce reply waits for the signed-in browser Device to acknowledge an RTC text send before the forwarding job fails for replay. |
 | `SESSION_MAX_ACTIVE` | `1000` | Live agent sessions allowed at once |
 | `SESSION_RATE_LIMIT_PER_MINUTE` | `30` | Sign-in attempts allowed per client address per minute |
 | `REQUEST_TIMEOUT_MS` | `12000` | VoiceML/SCRT upstream timeout |
@@ -667,6 +670,9 @@ X-CSRF-Token: <agent-csrf-token>
 | `POST /api/messages/sync` | Agent | Walk history from the newest page (or from `cursor`, a previous response's `next`) for a bounded number of pages; `stopWhenKnown` stops at the first page that changed nothing |
 | `POST /api/messages/media` | Agent multipart | Upload one MMS attachment for signed public delivery |
 | `POST /api/messages` | Agent | Send SMS/MMS through VoiceML Messages |
+| `POST /api/rtc/messages/inbound` | Agent bearer+CSRF | Persist an SDK `Device.messages` text before the handler acknowledges it; forwards to Salesforce when messaging is enabled |
+| `POST /api/rtc/messages/receipt` | Agent bearer+CSRF | Apply `sent`/`delivered`/`read`/`failed` receipts to the thread and delivery acknowledgement path |
+| `POST /api/rtc/messages/{commandId}/result` | Agent bearer+CSRF | Return the browser Device's result for an outbound RTC text command |
 | `GET /api/messages/{sid}` | Agent | Fetch one stored message and attachment metadata |
 | `POST /api/scv/voice-calls` | Agent | Create an SCRT Voice Call. An optional `accountSid` (the incoming leg's `AccountSid`) must match the session's account, or `403 ACCOUNT_MISMATCH` |
 | `POST /api/scv/voice-calls/close-orphans` | Agent | Close this agent's Voice Calls left active by a tab that is gone (this session's calls not listed in `keep`, or another session's with no open event stream); returns `{closed,failed}` |
@@ -680,8 +686,11 @@ X-CSRF-Token: <agent-csrf-token>
 | `GET /api/public/recordings/{grantId}/content` | Signed, expiring grant | Stream recording audio with Range support |
 | `GET /api/voiceml/sip-domains/{domainSid}/recording` | Agent | Optional separate SIP-domain recording administration; not browser RTC signalling or Call-SID derivation |
 | `POST /api/voiceml/sip-domains/{domainSid}/recording` | Agent | Update that optional recording mode/trim; live behavior requires VoiceML/TwiML validation |
-| `GET /api/public/events/{streamId}` | Random stream token | Subscribe to the agent’s VoiceML SSE events; a reconnecting browser resumes after the last event it received |
-| `POST /api/public/voiceml/events/{webhookId}` | VoiceML HMAC | Ingest recording, transcription, inbound-message, and delivery-receipt callbacks |
+| `GET /api/public/events/{streamId}` | Random stream token | Subscribe to the agent’s VoiceML SSE events; a reconnecting browser resumes after the last event it received, with the retained log keyed to the durable agent route |
+| `POST /api/public/voiceml/events/{webhookId}` | VoiceML HMAC | Ingest recording, transcription, inbound-message, and delivery-receipt callbacks. The per-agent route and event log survive logout/expiry until `CALLBACK_ROUTE_TTL_SECONDS` |
+| `GET /api/admin/jobs` | Operator bearer (`OPERATOR_API_TOKEN`) | List failed/queue-full forwarding jobs with safe error codes/statuses and queue counts |
+| `POST /api/admin/jobs/{id}/replay` | Operator bearer (`OPERATOR_API_TOKEN`) | Requeue one failed job; conflicts for non-failed/in-flight jobs |
+| `GET /utility` | Public built page | Console utility shell controlled by `/api/public`/same-origin connector runtime; no credentials stored |
 
 `POST /api/public/session` requires `accountSid`, REST `apiKey`, `baseUrl`, `identity`, and `agentAccessKey`; the login form’s sixth field, `callerId`, remains public tab-scoped call configuration and is supplied as outgoing `From`. The server looks up the identity in `VOICEML_AGENTS`, requires the account to match, and SHA-256/timing-safe verifies the access key against `accessKeySha256`. Session creation returns `sessionToken`, `csrfToken`, `eventsUrl`, `webhookUrl`, `accountSid`, `baseUrl`, `identity`, `expiresAt`, and `iceServers`. It never returns the REST key, raw agent access key, `accessKeySha256`, signing-key SID/secret, or outgoing application SID. The sealed server session stores the REST key, signing secret and access-key hash; `SessionStore`’s public return exposes none of them.
 
@@ -818,16 +827,16 @@ tests/                      Unit and local HTTP integration tests
 
 Salesforce is the agent workspace. Use native Omni-Channel calling and Messaging controls where available. For SDK features with no native control, use a utility inside the Salesforce console rather than requiring agents to open a standalone app.
 
-| Proposed addition | What it would take |
+| Addition | Status / remaining work |
 | --- | --- |
-| Durable provider callback URLs | Give VoiceML a stable destination independent of browser sign-in, retain account and call/message correlation server-side, and test late callbacks after logout, expiry and restart. |
-| Recoverable Salesforce messaging failures | Add queue depth and drop alerts, store failed jobs for operator replay, and verify idempotency before retrying after an ambiguous provider response. |
-| Agent audio diagnostics | Expose SDK microphone permission, device selection and audio self-tests. Evaluate supported Media Session mute/hangup controls separately; the browser API does not provide general Bluetooth HID control. |
-| Call waiting, swap and consult | Evaluate the SDK's capability-aware multi-call methods. Model each leg in Salesforce and verify its events, recording behavior and hold state before changing the one-call policy. |
-| Transfer, conference and supervision | Start with the live platform prerequisites in the [design proposal](docs/transfer-conference-design.md). The SDK does not complete transfers or mix conference audio with its default transport. |
-| Live call handoff | Evaluate SDK device handoff and reconnect credentials. A planned handoff between live Devices is different from recovering a call after an unexpected tab close. |
-| Additional channels and media | Bring extension messaging into Salesforce Messaging using [the same agent workspace and explicit transport routing](docs/messaging.md#agent-experience-in-salesforce). Expose SDK video in Salesforce when the browser, transport and console utility support it. |
-| High availability | If required, move shared state and job coordination to a multi-replica design with routing for live agent streams. |
+| Durable provider callback URLs | Implemented per account + identity for `CALLBACK_ROUTE_TTL_SECONDS`, with sealed tenant credentials and retained route event logs; live late-callback validation remains. |
+| Recoverable Salesforce messaging failures | Implemented failed-job retention (including queue-full rejections), operator list/replay API and guarded replay; live ambiguous-provider-outcome validation remains. |
+| Console utility and audio diagnostics | Implemented deployable `voiceMlRtcUtility` LWC shell, `/utility` page, audio diagnostics/self-tests and capability-gated Media Session mute/hangup. Live Salesforce utility-bar and headset validation remain. |
+| Call waiting, swap and consult | Implemented capability-gated SDK controls (additional dial, waiting answer, swap, consult/cancel); live multi-call validation remains. |
+| RTC video and extension texting | Implemented console utility video controls with track display relay and `Device.messages` inbound/outbound/receipt integration into the native conversation model; live browser/video and Salesforce Messaging validation remain. |
+| Transfer, conference and supervision | Blocked on live platform validation in the [design proposal](docs/transfer-conference-design.md); the SDK does not complete transfers or mix conference audio with its default transport. |
+| Explicit live-device handoff | Evaluated: requires a second registered Device for the same identity; not exposed because it conflicts with the one-Device ownership model. |
+| High availability | Not implemented; requires networked state/job coordination and routing for live agent streams. |
 
 The [live verification checklist](docs/verification.md#live-checklist) tracks validation of existing features, including calls, hold/resume, recording, callback signatures, tab ownership, TURN and restart recovery.
 

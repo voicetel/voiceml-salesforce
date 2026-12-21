@@ -6,6 +6,7 @@ import { VoiceMLEventStream } from './event-stream.js';
 import { clearConnectorSession, loadConnectorSession } from './session.js';
 import { VoiceMLRtcSoftphone } from './softphone/voiceml-rtc-softphone.js';
 import { VoiceMLSdk } from './voiceml-sdk.js';
+import { createUtilityBridge } from './utility-bridge.js';
 
 const status = document.getElementById('status');
 const standaloneControls = document.getElementById('standalone-controls');
@@ -28,6 +29,7 @@ const api = new ConnectorApi({ session: session?.voiceml });
 const softphone = new VoiceMLRtcSoftphone({
     configuration: session?.softphone,
     tokenProvider: () => api.createRtcToken(),
+    textMessageHandler: (message) => api.rtcInboundMessage(message),
 });
 // A standalone tab has no Salesforce channel to publish to. Keep adapter events
 // local there instead of letting the SDK throw on every publish.
@@ -38,6 +40,7 @@ const sdk = new VoiceMLSdk({
     ...(isStandalone ? { publish: () => {}, publishFailure: ({ error }) => setStatus(error) } : {}),
 });
 const connector = new VoiceMLConnector(sdk);
+createUtilityBridge({ sdk, softphone });
 let eventStream = null;
 let loginPending = false;
 initializeConnector(connector);

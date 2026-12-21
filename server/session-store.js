@@ -21,8 +21,12 @@ function key(value) {
 const ACTIVE_VOICE_CALL_TTL_MS = 24 * 60 * 60 * 1000;
 
 // The agent behind a session, independent of the session itself.
+function agentKeyFrom(accountSid, identity) {
+    return key(`${String(accountSid || '').toLowerCase()}:${identity || ''}`);
+}
+
 function agentKey(session) {
-    return key(`${String(session.accountSid || '').toLowerCase()}:${session.identity || ''}`);
+    return agentKeyFrom(session.accountSid, session.identity);
 }
 
 function token() {
@@ -33,12 +37,13 @@ function token() {
 // outlive a connector restart. Each is looked up by the hash of its token and
 // expires on its own.
 export class SessionStore {
-    constructor({ state, ttlSeconds = 28800, now = () => Date.now() } = {}) {
+    constructor({ state, ttlSeconds = 28800, callbackRouteTtlSeconds = 30 * 86400, now = () => Date.now() } = {}) {
         if (!state) {
             throw new Error('SessionStore needs the state database');
         }
         this.state = state;
         this.ttlSeconds = ttlSeconds;
+        this.callbackRouteTtlSeconds = callbackRouteTtlSeconds;
         this.now = now;
         this.activity = new Map();
     }
@@ -59,37 +64,89 @@ export class SessionStore {
         const sessionToken = token();
         const csrfToken = token();
         const eventStreamToken = token();
-        const webhookId = token();
         const time = this.now();
         const expiresAt = time + ttlSeconds * 1000;
         const sessionKey = key(sessionToken);
-        await this.state.transaction(() => this.state.run(
-            'INSERT INTO sessions (key, stream_key, webhook_key, account_sid, base_url, csrf_hash, value, last_active_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            sessionKey,
-            key(eventStreamToken),
-            key(webhookId),
+        const routeKey = agentKeyFrom(accountSid, identity);
+        const created = await this.state.transaction(async () => {
+            const existing = await this.state.get('SELECT * FROM callback_routes WHERE agent_key = ? AND expires_at > ?', routeKey, time);
+            let route;
+            if (existing) {
+                const previous = this.state.open(existing.value);
+                route = {
+                    ...previous,
+                    apiKey,
+                    baseUrl,
+                    accountSid,
+                    identity,
+                    webhookId: previous.webhookId,
+                };
+                await this.state.run(
+                    'UPDATE callback_routes SET value = ?, updated_at = ?, expires_at = ? WHERE agent_key = ?',
+                    this.state.seal(route),
+                    time,
+                    time + this.callbackRouteTtlSeconds * 1000,
+                    routeKey,
+                );
+            } else {
+                const webhookId = token();
+                route = { webhookId, apiKey, baseUrl, accountSid, identity };
+                await this.state.run(
+                    'INSERT INTO callback_routes (agent_key, account_sid, identity, webhook_key, stream_key, value, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    routeKey,
+                    accountSid || '',
+                    identity || '',
+                    key(webhookId),
+                    key(`route:${routeKey}`),
+                    this.state.seal(route),
+                    time,
+                    time + this.callbackRouteTtlSeconds * 1000,
+                );
+            }
+            const routeRow = await this.state.get('SELECT stream_key FROM callback_routes WHERE agent_key = ?', routeKey);
+            // The session keeps its own random webhook key column for compatibility,
+            // while the public URL uses the durable agent route ID.
+            await this.state.run(
+                'INSERT INTO sessions (key, stream_key, webhook_key, account_sid, base_url, csrf_hash, value, last_active_at, expires_at, agent_key, event_stream_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                sessionKey,
+                key(eventStreamToken),
+                key(`${route.webhookId}:${sessionToken}`),
+                accountSid,
+                baseUrl,
+                key(csrfToken),
+                // Sealed together: whoever opens the database holds no token and no tenant key.
+                this.state.seal({
+                    sessionToken,
+                    apiKey,
+                    eventStreamToken,
+                    webhookId: route.webhookId,
+                    identity,
+                    signingKeySid,
+                    signingKeySecret,
+                    outgoingApplicationSid,
+                    accessKeySha256,
+                    ...(sipDomain ? { sipDomain } : {}),
+                    ...(sipServer ? { sipServer } : {}),
+                }),
+                time,
+                expiresAt,
+                routeKey,
+                routeRow.stream_key,
+            );
+            return { route, streamKey: routeRow.stream_key };
+        });
+        this.activity.set(sessionKey, time);
+        return {
+            sessionToken,
+            csrfToken,
+            eventStreamToken,
+            eventStreamKey: created.streamKey,
+            webhookId: created.route.webhookId,
             accountSid,
             baseUrl,
-            key(csrfToken),
-            // Sealed together: whoever opens the database holds no token and no tenant key.
-            this.state.seal({
-                sessionToken,
-                apiKey,
-                eventStreamToken,
-                webhookId,
-                identity,
-                signingKeySid,
-                signingKeySecret,
-                outgoingApplicationSid,
-                accessKeySha256,
-                ...(sipDomain ? { sipDomain } : {}),
-                ...(sipServer ? { sipServer } : {}),
-            }),
-            time,
+            identity,
             expiresAt,
-        ));
-        this.activity.set(sessionKey, time);
-        return { sessionToken, csrfToken, eventStreamToken, webhookId, accountSid, baseUrl, identity, expiresAt };
+        };
     }
 
     async get(sessionToken, csrfToken) {
@@ -107,7 +164,11 @@ export class SessionStore {
     }
 
     async getByKey(sessionKey) {
-        return this.#optional(await this.#row('key', sessionKey));
+        const live = await this.#optional(await this.#row('key', sessionKey));
+        if (live) {
+            return live;
+        }
+        return this.#routeContextByAgentKey(sessionKey);
     }
 
     async getByEventStream(eventStreamToken) {
@@ -119,6 +180,22 @@ export class SessionStore {
     }
 
     async getByWebhookId(webhookId) {
+        const route = await this.state.get('SELECT * FROM callback_routes WHERE webhook_key = ? AND expires_at > ?', key(webhookId), this.now());
+        if (route) {
+            const context = this.#routeContext(route);
+            const live = await this.state.get('SELECT * FROM sessions WHERE agent_key = ? AND expires_at > ? ORDER BY last_active_at DESC LIMIT 1', route.agent_key, this.now());
+            if (!live) {
+                return context;
+            }
+            const session = this.#session(live);
+            return {
+                ...session,
+                ...(context.apiKey ? { apiKey: context.apiKey, baseUrl: context.baseUrl } : {}),
+                webhookId: context.webhookId,
+                eventStreamKey: context.eventStreamKey,
+            };
+        }
+        // Sessions created before durable routes keep their original lookup.
         const row = await this.#row('webhook_key', key(webhookId));
         if (row) {
             return this.#session(row);
@@ -274,10 +351,50 @@ export class SessionStore {
         return row ? this.#session(row) : null;
     }
 
+    async #routeContextByAgentKey(agentKey) {
+        const route = await this.state.get('SELECT * FROM callback_routes WHERE agent_key = ? AND expires_at > ?', agentKey, this.now());
+        if (!route) {
+            return null;
+        }
+        const live = await this.state.get('SELECT * FROM sessions WHERE agent_key = ? AND expires_at > ? ORDER BY last_active_at DESC LIMIT 1', agentKey, this.now());
+        const context = this.#routeContext(route);
+        if (!live) {
+            return context;
+        }
+        const session = this.#session(live);
+        return {
+            ...session,
+            ...(context.apiKey ? { apiKey: context.apiKey, baseUrl: context.baseUrl } : {}),
+            webhookId: context.webhookId,
+            eventStreamKey: context.eventStreamKey,
+        };
+    }
+
+    #routeContext(row) {
+        const value = this.state.open(row.value);
+        return {
+            key: row.agent_key,
+            agentKey: row.agent_key,
+            accountSid: row.account_sid,
+            identity: row.identity,
+            baseUrl: value.baseUrl,
+            apiKey: value.apiKey,
+            webhookId: value.webhookId,
+            eventStreamKey: row.stream_key,
+            eventStreamToken: null,
+            sessionToken: null,
+            csrfToken: null,
+            expiresAt: row.expires_at,
+            callbackRoute: true,
+        };
+    }
+
     #session(row) {
         return {
             ...this.state.open(row.value),
             key: row.key,
+            agentKey: row.agent_key || null,
+            eventStreamKey: row.event_stream_key || null,
             accountSid: row.account_sid,
             baseUrl: row.base_url,
             expiresAt: row.expires_at,

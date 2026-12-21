@@ -123,6 +123,21 @@ export class ConnectorApi {
         return this.request(`/voiceml/calls/${encodeURIComponent(callSid)}/recordings`);
     }
 
+    rtcInboundMessage(message) {
+        return this.request('/rtc/messages/inbound', { method: 'POST', body: message });
+    }
+
+    rtcInboundReceipt(receipt) {
+        return this.request('/rtc/messages/receipt', { method: 'POST', body: receipt });
+    }
+
+    rtcMessageResult(commandId, result) {
+        return this.request(`/rtc/messages/${encodeURIComponent(commandId)}/result`, {
+            method: 'POST',
+            body: result,
+        });
+    }
+
     createRecordingLink({ recordingSid, callSid, callId }) {
         return this.request('/voiceml/recording-links', {
             method: 'POST',

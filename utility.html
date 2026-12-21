@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>VoiceML RTC Utility</title>
+        <link rel="stylesheet" href="/src/styles.css" />
+    </head>
+    <body>
+        <main class="connector-shell">
+            <img src="/voiceml.svg" alt="VoiceML" class="brand" />
+            <h1>VoiceML RTC Utility</h1>
+            <p id="utility-status" class="status">Connecting to the VoiceML connector…</p>
+            <p id="utility-error" class="error" role="alert"></p>
+            <p class="hint">This console utility controls the Device already registered by VoiceML. It does not sign in again or open a second Device.</p>
+            <div class="dial-row">
+                <button id="refresh" type="button">Refresh state</button>
+                <button id="diagnose" type="button">Audio diagnostics</button>
+            </div>
+            <section class="call-controls" aria-label="Audio self-tests">
+                <button id="test-mic" type="button">Test microphone</button>
+                <button id="test-output" type="button">Test speaker</button>
+            </section>
+            <section aria-label="Calls">
+                <h2>Calls</h2>
+                <div id="calls" class="hint">No active calls.</div>
+                <label for="destination">Destination for additional call or consult</label>
+                <input id="destination" type="tel" autocomplete="tel" placeholder="+E.164 number" />
+                <div class="dial-row">
+                    <button id="dial-additional" type="button" disabled>Add call</button>
+                    <button id="consult" type="button" disabled>Consult</button>
+                    <button id="cancel-consult" type="button" disabled>Cancel consult</button>
+                </div>
+            </section>
+            <section aria-label="Video">
+                <h2>Video</h2>
+                <div id="video-status" class="hint">Video is available after an active call connects.</div>
+                <div id="video-panel" hidden>
+                    <video id="local-video" autoplay playsinline muted></video>
+                    <video id="remote-video" autoplay playsinline muted></video>
+                </div>
+                <div class="call-controls">
+                    <button id="video-start" type="button" disabled>Start video</button>
+                    <button id="video-stop" type="button" disabled>Stop video</button>
+                </div>
+            </section>
+            <details>
+                <summary>Last result</summary>
+                <pre id="utility-result"></pre>
+            </details>
+        </main>
+        <script type="module" src="/src/utility.js"></script>
+    </body>
+</html>

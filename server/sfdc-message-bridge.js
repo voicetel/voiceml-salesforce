@@ -67,6 +67,7 @@ export class SfdcMessageBridge {
         state = null,
         conversationStore = null,
         eventHub = null,
+        rtcMessageRouter = null,
         store = null,
         jobs = null,
         channelAddressIdentifier,
@@ -94,6 +95,7 @@ export class SfdcMessageBridge {
         }
         this.conversationStore = conversationStore;
         this.eventHub = eventHub;
+        this.rtcMessageRouter = rtcMessageRouter;
         this.store = store || new SfdcConversationStore({ state: this.state, now });
         this.jobs = jobs || new JobStore({ state: this.state, now, maxJobs: maxQueue });
         this.channelAddressIdentifier = channelAddressIdentifier;
@@ -265,6 +267,33 @@ export class SfdcMessageBridge {
         return this.jobs.count('parked');
     }
 
+    failedCount() {
+        return this.jobs.failedCount();
+    }
+
+    failedJobs(options = {}) {
+        return this.jobs.listFailed(options);
+    }
+
+    async replayFailed(id) {
+        const result = await this.jobs.replay(id);
+        if (result === 'queued') {
+            this.#schedule(await this.jobs.nextRunAt());
+            this.kick();
+        }
+        return result;
+    }
+
+    async counts() {
+        const counts = await this.jobs.counts();
+        return {
+            queued: counts.queued || 0,
+            running: counts.running || 0,
+            parked: counts.parked || 0,
+            failed: counts.failed || 0,
+        };
+    }
+
     // Live sessions this bridge may send from.
     async sessionCount() {
         return (await this.sessionStore.liveSessions()).filter((session) => this.#allowed(session)).length;
@@ -294,6 +323,8 @@ export class SfdcMessageBridge {
                 channelAddressIdentifier,
                 endUserClientIdentifier,
                 direction: 'inbound',
+                transport: event.transport || 'rest',
+                replyAddress: event.replyAddress || null,
             });
             await this.#maybeCreateAgentWork(await this.store.bySid(event.sid));
             await this.store.markSeen(textKey);
@@ -344,6 +375,8 @@ export class SfdcMessageBridge {
                 channelAddressIdentifier,
                 endUserClientIdentifier,
                 direction: 'inbound',
+                transport: event.transport || 'rest',
+                replyAddress: event.replyAddress || null,
             });
             await this.#maybeCreateAgentWork(await this.store.bySid(event.sid));
             await this.store.markSeen(mediaKey);
@@ -417,9 +450,14 @@ export class SfdcMessageBridge {
             return PARKED;
         }
         const { session } = selected;
-        // The conversation store is keyed by stream, exactly as the webhook routes are.
-        const streamToken = session.eventStreamToken;
+        // The conversation store is keyed by the durable agent stream, not the
+        // ephemeral session token.
+        const streamToken = session.eventStreamKey || session.eventStreamToken;
         const from = event.channelAddressIdentifier || this.channelAddressIdentifier;
+        const prior = event.conversationIdentifier ? await this.store.byConversationId(event.conversationIdentifier) : null;
+        if (prior?.transport === 'rtc') {
+            return this.#sendRtcSfdcEvent(event, prior, session, streamToken, from, eventKey);
+        }
         await this.conversationStore?.assertCanSend(streamToken, from, event.recipient);
         const media = [];
         for (const attachment of event.attachments || []) {
@@ -457,6 +495,50 @@ export class SfdcMessageBridge {
             await this.eventHub?.publish(session, { ...stored, type: 'message' });
         }
         return created;
+    }
+
+    async #sendRtcSfdcEvent(event, prior, session, streamToken, from, eventKey) {
+        if ((event.attachments || []).length > 0) {
+            throw new HttpError(400, 'Attachments are not supported for RTC extension messages', { code: 'RTC_ATTACHMENTS_UNSUPPORTED' });
+        }
+        if (!this.rtcMessageRouter || !this.conversationStore) {
+            throw new HttpError(503, 'RTC message routing is not available', { code: 'RTC_MESSAGE_ROUTER_UNAVAILABLE' });
+        }
+        const to = prior.replyAddress || event.recipient;
+        const sent = await this.rtcMessageRouter.send(session, {
+            commandId: `rtc:${eventKey}`,
+            to,
+            text: event.text || '',
+        });
+        const sid = `RT${key(`${session.accountSid}:${sent.id}:${to}`).slice(0, 32)}`;
+        await this.conversationStore.linkRtcMessage(streamToken, sent.id, sid, 'outbound-api');
+        await this.store.correlate(sid, {
+            entryId: event.identifier,
+            conversationIdentifier: event.conversationIdentifier,
+            workItemId: event.workItemId,
+            channelAddressIdentifier: from,
+            endUserClientIdentifier: event.recipient,
+            direction: 'outbound-api',
+            transport: 'rtc',
+            replyAddress: to,
+        });
+        await this.store.markSeen(eventKey);
+        const now = new Date().toISOString();
+        const stored = await this.conversationStore.upsert(streamToken, {
+            sid,
+            direction: 'outbound-api',
+            status: 'sent',
+            from,
+            to: event.recipient,
+            body: event.text || '',
+            transport: 'rtc',
+            replyAddress: to,
+            rtcRef: sent.id,
+            date_created: now,
+            date_updated: now,
+        });
+        await this.eventHub?.publish(session, { ...stored, type: 'message' });
+        return { sid: sent.id, direction: 'outbound-api', status: 'sent' };
     }
 
     async #maybeCreateAgentWork(correlation) {
@@ -510,7 +592,7 @@ export class SfdcMessageBridge {
     async #record(job) {
         const recorded = await this.jobs.enqueue(job);
         if (recorded.full) {
-            this.logger.error(`Salesforce bridge queue is full; dropping ${job.id}`);
+            this.logger.error(`Salesforce bridge queue is full; stored ${job.id} as failed for operator replay`);
         }
         return recorded;
     }
@@ -570,8 +652,8 @@ export class SfdcMessageBridge {
                 this.#schedule(runAt);
                 return;
             }
-            await this.jobs.done(job.id);
-            this.logger.error(`Salesforce bridge dropped ${job.id} after ${attempts} attempt(s): ${error.message}`);
+            await this.jobs.fail(job.id, attempts, error);
+            this.logger.error(`Salesforce bridge stored failed job ${job.id} after ${attempts} attempt(s): ${error.code || error.status || 'error'}`);
             return;
         }
         if (outcome === PARKED) {

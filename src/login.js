@@ -47,6 +47,7 @@ form.addEventListener('submit', async (event) => {
             // after registration succeeds; failure leaves the login form here.
             const softphone = new VoiceMLRtcSoftphone({
                 tokenProvider: () => api.createRtcToken(),
+                textMessageHandler: (message) => api.rtcInboundMessage(message),
             });
             const sdk = new VoiceMLSdk({
                 api,

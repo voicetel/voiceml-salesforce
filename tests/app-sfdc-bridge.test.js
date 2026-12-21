@@ -142,8 +142,9 @@ describe('webhook hand-off to the Salesforce bridge', () => {
         expect(loggedOut.status).toBe(200);
         expect(await bridge.sessionCount()).toBe(0);
         expect(await bridge.pendingCount()).toBe(0);
-        // A webhook for the destroyed session is refused before any forwarding.
-        expect((await signedWebhook({ MessageSid: INBOUND_SID, From: CUSTOMER_NUMBER, To: CALLER_ID, Body: 'Again' })).status).toBe(404);
+        // The durable callback route still accepts a signed late provider event.
+        expect((await signedWebhook({ MessageSid: INBOUND_SID, From: CUSTOMER_NUMBER, To: CALLER_ID, Body: 'Again' })).status).toBe(204);
+        expect(await bridge.pendingCount()).toBeGreaterThanOrEqual(1);
     });
 
     it('has already acknowledged VoiceML before the bridge runs, so a throwing bridge cannot fail the callback', async () => {

@@ -6,14 +6,17 @@ This connector supports immediate SMS/MMS through VoiceML’s Twilio-compatible 
 
 Use the native Salesforce Messaging conversation UI for agents. The `/messages` page is useful for standalone development and testing; it is not required in a Salesforce rollout. In Salesforce, agents accept conversations from Omni-Channel, read and reply in the conversation workspace, and see delivery acknowledgements there when configured.
 
-**Planned RTC extension messaging:** Bring `Device.messages` into the same Salesforce workspace through a BYO CCaaS channel. The SDK handles messages addressed to the registered Device; the REST path handles carrier SMS/MMS, attachments and opt-outs. Those transport differences do not require separate agent interfaces.
+### RTC extension messaging
 
-Before enabling the RTC channel:
+The connector wires `Device.messages` into the same Salesforce conversation model:
 
-- Assign one ingress path per address so a text delivered by both a webhook and the SDK does not create two Salesforce conversations. Keep transport and address on the conversation binding so replies use the same route.
-- Settle an SDK inbound message only after it has been durably recorded. Verify redelivery when the handler fails or the agent's Device is offline.
-- Map SDK send, delivery and read states to the supported Salesforce events. Keep carrier opt-out enforcement and attachment handling on the existing REST route.
-- Exercise both routes in the live Salesforce console: one conversation per inbound text, a reply through the expected address, and accurate delivery state.
+- The connector runtime installs `device.messages.setHandler()` before registration. Inbound SDK texts are posted to `POST /api/rtc/messages/inbound` with the agent session; the handler resolves only after the event, thread and any Salesforce forwarding job commit. A handler rejection leaves the text with the platform for redelivery.
+- Each conversation stores `transport: 'rtc'` and its `replyAddress` (the SDK `message.from`) alongside the Salesforce correlation. The reply path chooses the transport from that stored binding, never from a Salesforce-provided callback URL.
+- A Salesforce reply to an RTC conversation is sent as an SSE `rtc-message-send` command to the live connector stream. The browser calls `device.messages.send(to, text, { id: commandId })` and returns `POST /api/rtc/messages/:commandId/result`; the server waits up to `RTC_MESSAGE_TIMEOUT_MS` before failing the job for operator replay.
+- `device.messages.receipt` events post `POST /api/rtc/messages/receipt`. `sent`, `delivered`, `read` and `failed` update the same thread entry; only `delivered` produces the existing Salesforce delivery acknowledgement for an outbound interaction. Carrier SMS read receipts are never synthesized.
+- No attachments are sent over the RTC text path yet; an RTC reply with a Salesforce attachment fails with `RTC_ATTACHMENTS_UNSUPPORTED` and remains visible as a failed job. REST SMS/MMS keeps its existing attachments and STOP/START/HELP enforcement.
+
+Assign one ingress path per address: do not point a VoiceML number webhook and an RTC extension at the same Salesforce conversation address. The channel address for RTC messages uses `CHANNEL_ADDRESS_IDENTIFIER` when messaging is enabled (otherwise the agent identity is used only in the local thread). Live validation of the native Salesforce Messaging workspace and both transports remains on the verification checklist.
 
 ## Message flow
 

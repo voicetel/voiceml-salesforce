@@ -129,7 +129,7 @@ describe('state database', () => {
             const again = await testState(filePath);
             expect(await again.get('SELECT key FROM markers WHERE key = ?', 'kept')).toEqual({ key: 'kept' });
             expect(again.open((await again.get('SELECT value FROM threads WHERE sid = ?', 'SM1')).value)).toEqual({ body: 'private message body', apiKey: 'tenant-secret-key' });
-            expect((await again.get('SELECT version FROM schema_version')).version).toBe(2);
+            expect((await again.get('SELECT version FROM schema_version')).version).toBe(3);
             await again.close();
         } finally {
             await rm(directory, { recursive: true, force: true });

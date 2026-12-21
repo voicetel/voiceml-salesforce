@@ -183,6 +183,8 @@ SCV_SCRT_BASE_URL=
 SCV_ALLOW_INSECURE_DEV=false
 VOICEML_AGENTS=
 VOICEML_AGENTS_FILE=data/agents.json
+CALLBACK_ROUTE_TTL_SECONDS=2592000
+OPERATOR_API_TOKEN=
 VOICEML_ALLOWED_ACCOUNT_SIDS=REPLACE_WITH_VOICEML_ACCOUNT_SID
 VOICEML_ALLOWED_BASE_URLS=https://voiceml.voicetel.com
 SOFTPHONE_WSS_ORIGINS=wss://REPLACE_WITH_ACTUAL_EDGE_HOST:8443
@@ -312,7 +314,7 @@ Use the **test user** for the final checks. An admin’s broader permissions can
 1. **User:** in Setup → Users, open the agent. Assign the org’s applicable Service Cloud Voice partner telephony license and agent permission sets. Confirm access to the console app, Omni-Channel, Voice Call records and the test contacts.
 2. **Contact Center:** open **VoiceML Contact Center** and add the test user through its user/membership controls. Verify the user appears in the member list. `userSyncingSupported` is disabled, so provisioning `agent_1` on the server does not add the Salesforce user.
 3. **Omni-Channel:** enable Omni-Channel if needed. Create or select an available presence status for the voice service channel. Grant the user access to that status through a permission set or profile and assign a presence configuration with enough capacity for a call. Check queue membership and routing if the org uses queues.
-4. **Console:** in Setup → App Manager, edit the Lightning console app used by the agent. Check its utility items for Omni-Channel and its navigation for the objects agents need. Confirm the user is assigned to this app. Save and reopen the console.
+4. **Console:** in Setup → App Manager, edit the Lightning console app used by the agent. Check its utility items for Omni-Channel and add **VoiceML RTC Utility** from the deployed `voiceMlRtcUtility` Lightning Web Component. Set the component's `connectorUrl` property to the public HTTPS origin followed by `/utility`. Confirm the agent has access to the utility bar option and the app's navigation includes the objects agents need. Save and reopen the console.
 5. **Browser trust:** in Setup → Trusted URLs (formerly CSP Trusted Sites), allow the connector’s exact HTTPS origin for the applicable Lightning context and frame loading (`frame-src`). Review the browser console for blocked resources. Keep Salesforce origin checks enabled. The host page must delegate microphone access to the embedded connector; the agent must also grant browser and OS permission. Microphone capture begins on dial or answer.
 
 **Checkpoint:** Sign in as the test user, open the console and expand Omni-Channel. The voice sign-in flow should open the custom login page and the assigned presence status should be available. If no voice controls appear, check licensing, membership, app access and presence settings before rotating keys.
@@ -347,7 +349,7 @@ If either call fails, record the UTC time, direction, browser version, connector
 
 ### Recording and transcription
 
-Obtain recording consent and confirm retention rules first. In the embedded login page after sign-in, expand **VoiceML callback configuration**. Use the URL for the **current session** in the VoiceML application that owns the call. For the standalone session, the `/messages` page also shows its callback URL. Do not substitute a different session’s URL.
+Obtain recording consent and confirm retention rules first. In the embedded login page after sign-in, expand **VoiceML callback configuration**. Use the URL for that agent in the VoiceML application that owns the call. For the standalone session, the `/messages` page also shows its callback URL. The callback route is now stable for the agent's account and identity for `CALLBACK_ROUTE_TTL_SECONDS` (30 days by default), including across logout, session expiry and connector restarts; re-signing in refreshes the sealed tenant credential used to verify callbacks. Do not share one callback URL across different agents.
 
 | VoiceML operation | Callback field |
 | --- | --- |
@@ -355,7 +357,7 @@ Obtain recording consent and confirm retention rules first. In the embedded logi
 | `<Dial>` recording | `recordingStatusCallback` |
 | REST recording creation | `RecordingStatusCallback` |
 
-The callback URL has the form `https://voice-stage.example.com/api/public/voiceml/events/<webhook-id>`. Treat it as sensitive. **It changes with each new session.** Logout or expiry invalidates that route, so late callbacks may fail. Plan how the owning workflow will select a current URL per agent and call before relying on unattended delivery. A single hard-coded URL shared by all agents is unsuitable.
+The callback URL has the form `https://voice-stage.example.com/api/public/voiceml/events/<webhook-id>`. Treat it as sensitive. A route expires only when `CALLBACK_ROUTE_TTL_SECONDS` elapses without a sign-in or the connector's data is removed, so configure the agent's application once and avoid using one URL for multiple agents.
 
 Place another authorized test call. Wait for finalization and verify playback, seeking, duration and final transcript entries in Salesforce. Correlate the actual `Call.parameters.CallSid` with the callback’s call leg. See [callback examples](../README.md#configure-recording-and-transcription-callbacks) for placement. Optional SIP-domain recording helpers are separate from browser signaling.
 
@@ -388,6 +390,23 @@ printf '%s\n' "$NEW_SECRET" | npm run agents -- set-signing-key agent_1 \
 
 After a binding change, the next RTC token mint requires reauthentication. The default token lifetime is one hour; the connector session defaults to eight hours. Editing the file does not immediately revoke an issued token, invalidate every existing session or terminate an active call. For urgent revocation, disable provider access, end affected calls and follow your incident procedures.
 
+### Inspect and replay failed Salesforce jobs
+
+Set a high-entropy `OPERATOR_API_TOKEN` from your secret manager and restart the connector. Operators can inspect failed or queue-full forwarding jobs without exposing message bodies or credentials:
+
+```bash
+curl -fsS https://voice-stage.example.com/api/admin/jobs \
+  -H "Authorization: Bearer $OPERATOR_API_TOKEN"
+curl -fsS -X POST https://voice-stage.example.com/api/admin/jobs/INBOUND_JOB_ID/replay \
+  -H "Authorization: Bearer $OPERATOR_API_TOKEN"
+```
+
+Replay only requeues a job that is in the failed state; a second replay while it is queued or running returns a conflict. Check the returned error code/status and the connector log before retrying an ambiguous provider send. The connector still treats Salesforce as the system of record and does not create a Salesforce-side notification for failed jobs.
+
+### Use the Salesforce console utility
+
+The deployed `voiceMlRtcUtility` LWC appears in the console utility bar after an administrator adds it to the agent app and sets `connectorUrl` to `https://voice-stage.example.com/utility`. It controls the same signed-in Device through the same-origin connector page and exposes capability-gated additional-call, waiting/swapping, consult, audio diagnostics, video and text controls. Confirm the connector origin is allowed as an iframe source in Salesforce Trusted URLs and allow microphone/camera delegation for the utility iframe. If the utility reports that it is waiting for the connector, ask the agent to sign in through Omni-Channel first; the utility never creates a second Device.
+
 ## Troubleshooting
 
 Start at the first failed checkpoint. Retest that step before changing another service.
@@ -408,13 +427,13 @@ Start at the first failed checkpoint. Retest that step before changing another s
 | Standalone works but no Salesforce record | Standalone intentionally skips SCRT. Test from the Salesforce console and confirm `scrtUrl`, `organizationId` and `reqInternalName` are supplied. |
 | Connected but silent or one-way audio | Check headset selection, OS/browser microphone grants, iframe delegation and ICE/TURN connectivity. Compare with a known working network. |
 | Wrong number or caller ID | Check the E.164 values and the outgoing application’s exact `To` and `From` handling. |
-| Recording or transcript missing | Compare call legs, session lifetime and callback URL. A `404` may indicate an expired session. For signature failures verify the exact externally visible URL and proxy behavior. Keep signature validation enabled. |
+| Recording or transcript missing | Compare call legs and callback URL. A `404` usually means the agent's callback route expired or never existed; re-sign in the agent to recreate/refresh it. For signature failures verify the exact externally visible URL and proxy behavior. Keep signature validation enabled. |
 
 ## Before enabling real users
 
 - [ ] Repeat the [live verification checklist](verification.md#live-checklist) with two dedicated agents on representative networks. Record results for each enabled feature.
 - [ ] Test token refresh, key rotation, registration recovery, restart, delayed callbacks and failure handling. Verify that a database and media backup can be restored with the correct keys in an isolated environment.
-- [ ] Review the [current limitations](../README.md#current-limitations), especially single-process operation, session-scoped webhooks and recovery after browser reload.
+- [ ] Review the [current limitations](../README.md#current-limitations), especially single-process operation, callback-route lifetime and recovery after browser reload.
 - [ ] Use separate production credentials, restrict origin and account lists, plan certificate renewal, and agree on monitoring and rollback. Keep the previous build and matching configuration available. For a failed pilot, take test agents offline, restore the prior routing and deployment, and recheck health before reopening access.
 
 Local automation cannot prove that Salesforce, VoiceML and your network work together. Keep the rollout limited to test users until the applicable live checks pass.

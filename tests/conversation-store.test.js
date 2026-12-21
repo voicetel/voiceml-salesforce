@@ -150,13 +150,14 @@ describe('conversation store', () => {
         let time = 1000;
         const sessions = new SessionStore({ state, ttlSeconds: 1, now: () => time });
         const session = await sessions.create(sessionCredentials());
-        await store.upsert(session.eventStreamToken, { sid: SID, direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'Kept with the session' });
-        await store.applyStatus(session.eventStreamToken, { sid: 'SMpending', status: 'delivered' });
-        expect(await store.list(session.eventStreamToken)).toHaveLength(1);
-        // Expired without a logout, as a closed tab would be.
+        await store.upsert(session.eventStreamKey, { sid: SID, direction: 'inbound', from: CUSTOMER_NUMBER, to: CALLER_ID, body: 'Kept with the durable route' });
+        await store.applyStatus(session.eventStreamKey, { sid: 'SMpending', status: 'delivered' });
+        expect(await store.list(session.eventStreamKey)).toHaveLength(1);
+        // Session expiry retires the browser session; the durable agent route
+        // keeps late-callback threads until its own retention expires.
         time += 2000;
         expect((await state.sweep(time)).sessions).toBe(1);
-        expect(await store.list(session.eventStreamToken)).toHaveLength(0);
-        expect((await store.upsert(session.eventStreamToken, { sid: 'SMpending', direction: 'outbound-api', from: CALLER_ID, to: CUSTOMER_NUMBER, body: '' })).status).toBe('queued');
+        expect(await store.list(session.eventStreamKey)).toHaveLength(1);
+        expect((await store.upsert(session.eventStreamKey, { sid: 'SMpending', direction: 'outbound-api', from: CALLER_ID, to: CUSTOMER_NUMBER, body: '' })).status).toBe('delivered');
     });
 });

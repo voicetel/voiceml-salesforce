@@ -57,8 +57,23 @@ export class FakeSoftphone extends EventEmitter {
         this.end = vi.fn(async () => {});
         this.mute = vi.fn(async () => {});
         this.hold = vi.fn(async (_sessionId, held) => held);
+        this.swap = vi.fn(async () => []);
+        this.consult = vi.fn(async () => ({ sessionId: 'rtc-consult-1', providerCallId: null }));
+        this.cancelConsult = vi.fn(async () => true);
         this.sendDigits = vi.fn(async () => {});
+        this.sendText = vi.fn(async (to, _text, options) => ({ id: options?.id || 'rtc-text-1', to }));
         this.updateIceServers = vi.fn(() => true);
+        this.getAudioDiagnostics = vi.fn(async () => ({ capabilities: {}, permission: { state: 'prompt' } }));
+        this.testMicrophone = vi.fn(async () => ({ status: 'completed' }));
+        this.testOutput = vi.fn(async () => ({ status: 'completed' }));
+        this.startVideo = vi.fn(async () => ({ status: 'supported' }));
+        this.stopVideo = vi.fn(async () => ({ status: 'supported' }));
+        this.getMedia = vi.fn(() => ({ localVideo: null, remoteVideo: null, videoTracks: 0 }));
+        this.getRtcCapabilities = vi.fn(async () => ({
+            hold: true, multiCall: false, callWaiting: false, swap: false, consult: false,
+            meeting: { video: { status: 'unsupported', reason: 'not enabled' } },
+        }));
+        this.capabilities = {};
     }
 }
 
@@ -73,6 +88,9 @@ export function fakeApi() {
         closeOrphanedVoiceCalls: vi.fn(async () => ({ closed: [], failed: [] })),
         createTranscript: vi.fn(async () => ({ result: 'created' })),
         sendRealtimeTranscript: vi.fn(async () => ({ result: 'created' })),
+        rtcInboundMessage: vi.fn(async () => ({})),
+        rtcInboundReceipt: vi.fn(async () => ({})),
+        rtcMessageResult: vi.fn(async () => ({ success: true })),
         startRecording: vi.fn(async () => ({ sid: RECORDING_SID, status: 'in-progress' })),
         setRecordingPaused: vi.fn(async (_callSid, paused) => ({ sid: RECORDING_SID, status: paused ? 'paused' : 'in-progress' })),
         listCallRecordings: vi.fn(async () => ({ recordings: [] })),

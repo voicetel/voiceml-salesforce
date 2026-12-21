@@ -127,6 +127,24 @@ export class ConversationStore {
         }
     }
 
+    async linkRtcMessage(streamKey, rtcId, sid, direction = 'inbound', { ttlMs = 24 * 60 * 60 * 1000 } = {}) {
+        const ref = key(`${streamKey}:${rtcId}`);
+        await this.state.run(
+            'INSERT INTO rtc_messages (ref_hash, stream_key, sid, direction, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (ref_hash) DO UPDATE SET stream_key = EXCLUDED.stream_key, sid = EXCLUDED.sid, direction = EXCLUDED.direction, expires_at = EXCLUDED.expires_at',
+            ref,
+            streamKey,
+            sid,
+            direction,
+            this.now().getTime() + ttlMs,
+        );
+        return ref;
+    }
+
+    async rtcMessage(streamKey, rtcId) {
+        const row = await this.state.get('SELECT sid, direction FROM rtc_messages WHERE ref_hash = ? AND stream_key = ? AND expires_at > ?', key(`${streamKey}:${rtcId}`), streamKey, this.now().getTime());
+        return row ? { sid: row.sid, direction: row.direction } : null;
+    }
+
     // Forgets the agent's threads. Opt-out state belongs to the account and stays.
     async clear(sessionToken) {
         const streamKey = key(sessionToken);
@@ -166,6 +184,10 @@ export class ConversationStore {
             numSegments: Number(input.num_segments ?? input.numSegments ?? previous?.numSegments ?? 1),
             numMedia: Number(input.num_media ?? input.numMedia ?? previous?.numMedia ?? 0),
             media: (input.media || previous?.media || []).map(normalizeMedia),
+            transport: input.transport || previous?.transport || 'rest',
+            replyAddress: input.replyAddress || previous?.replyAddress || null,
+            rtcRef: input.rtcRef || previous?.rtcRef || null,
+            wantsReadReceipt: input.wantsReadReceipt ?? previous?.wantsReadReceipt ?? false,
             dateCreated: iso(input.date_created || input.dateCreated || previous?.dateCreated, now),
             dateUpdated: iso(input.date_updated || input.dateUpdated || input.date_created || input.dateCreated || previous?.dateUpdated, now),
             dateSent: input.date_sent || input.dateSent || previous?.dateSent || null,
@@ -205,8 +227,13 @@ export class ConversationStore {
     // Scoped to the account when the session is known, so one agent's STOP
     // holds for every agent of that account.
     async #optOutKey(streamKey, from, to) {
-        const session = await this.state.get('SELECT account_sid FROM sessions WHERE stream_key = ?', streamKey);
-        return key(`${session?.account_sid || streamKey}:${from}:${to}`);
+        const session = await this.state.get(
+            'SELECT account_sid FROM sessions WHERE stream_key = ? OR event_stream_key = ? LIMIT 1',
+            streamKey,
+            streamKey,
+        );
+        const route = session ? null : await this.state.get('SELECT account_sid FROM callback_routes WHERE stream_key = ?', streamKey);
+        return key(`${session?.account_sid || route?.account_sid || streamKey}:${from}:${to}`);
     }
 
     async #applyOptOut(streamKey, from, to, action, time) {

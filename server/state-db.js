@@ -168,6 +168,43 @@ const MIGRATIONS = [`
         expires_at    INTEGER NOT NULL
     );
     CREATE INDEX active_voice_calls_agent ON active_voice_calls (agent_key);
+`, `
+    -- Durable provider callback routes, keyed by account and agent identity
+    -- rather than by an expiring browser session. The sealed value carries the
+    -- latest tenant credential so a signed callback can still be verified and
+    -- stored after logout, expiry or a restart.
+    ALTER TABLE sessions ADD COLUMN agent_key TEXT;
+    ALTER TABLE sessions ADD COLUMN event_stream_key TEXT;
+    CREATE INDEX sessions_agent ON sessions (agent_key, expires_at);
+
+    CREATE TABLE callback_routes (
+        agent_key   TEXT PRIMARY KEY,
+        account_sid TEXT NOT NULL,
+        identity    TEXT NOT NULL,
+        webhook_key TEXT NOT NULL UNIQUE,
+        stream_key  TEXT NOT NULL UNIQUE,
+        value       TEXT NOT NULL,
+        updated_at  INTEGER NOT NULL,
+        expires_at  INTEGER NOT NULL
+    );
+    CREATE INDEX callback_routes_expiry ON callback_routes (expires_at);
+
+    -- A failed job is kept for inspection and explicit replay. Its error is
+    -- sealed and only its code/status are returned by operator APIs.
+    ALTER TABLE jobs ADD COLUMN error_value TEXT;
+    ALTER TABLE jobs ADD COLUMN failed_at INTEGER;
+    CREATE INDEX jobs_failed ON jobs (state, failed_at);
+
+    -- Maps an RTC text message ID to its thread message so delivery/read
+    -- receipts can update the same conversation entry.
+    CREATE TABLE rtc_messages (
+        ref_hash   TEXT PRIMARY KEY,
+        stream_key TEXT NOT NULL,
+        sid        TEXT NOT NULL,
+        direction  TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX rtc_messages_expiry ON rtc_messages (expires_at);
 `];
 
 // A sealed value is a version, a fresh 96-bit IV, and AES-256-GCM over JSON.
@@ -221,7 +258,7 @@ function migrate(database) {
 // A key other than the one that sealed the database would make every stored
 // value fail at use time. Refuse at startup instead, and say why.
 function verifyKey(database, key) {
-    for (const table of ['sessions', 'grants', 'events', 'jobs', 'correlations', 'threads', 'pending_statuses', 'uploads']) {
+    for (const table of ['sessions', 'grants', 'events', 'jobs', 'correlations', 'threads', 'pending_statuses', 'uploads', 'callback_routes']) {
         const row = database.prepare(`SELECT value FROM ${table} LIMIT 1`).get();
         if (!row) {
             continue;
@@ -337,7 +374,10 @@ export class StateDatabase {
     // Removes a session with everything scoped to it. Grants are left to expire
     // on their own: a carrier may still be fetching media it was already given.
     async forgetSession(sessionKey) {
-        const stream = '(SELECT stream_key FROM sessions WHERE key = ?)';
+        // Legacy sessions kept their event log on the session row. Durable
+        // agent routes share that log across sessions, so only session-only
+        // rows are removed here; route streams are swept by their own expiry.
+        const stream = '(SELECT stream_key FROM sessions WHERE key = ? AND event_stream_key IS NULL)';
         for (const table of ['events', 'event_streams', 'threads', 'pending_statuses']) {
             await this.run(`DELETE FROM ${table} WHERE stream_key = ${stream}`, sessionKey);
         }
@@ -355,7 +395,13 @@ export class StateDatabase {
                 await this.forgetSession(key);
             }
             counts.sessions = expired.length;
-            const orphans = await this.all('SELECT stream_key FROM event_streams WHERE stream_key NOT IN (SELECT stream_key FROM sessions)');
+            counts.callbackRoutes = (await this.run('DELETE FROM callback_routes WHERE expires_at <= ?', now)).changes;
+            const orphans = await this.all(
+                `SELECT stream_key FROM event_streams
+                 WHERE stream_key NOT IN (SELECT stream_key FROM sessions WHERE event_stream_key IS NULL)
+                   AND stream_key NOT IN (SELECT event_stream_key FROM sessions WHERE event_stream_key IS NOT NULL)
+                   AND stream_key NOT IN (SELECT stream_key FROM callback_routes)`,
+            );
             for (const { stream_key } of orphans) {
                 await this.run('DELETE FROM events WHERE stream_key = ?', stream_key);
                 await this.run('DELETE FROM event_streams WHERE stream_key = ?', stream_key);
@@ -368,6 +414,7 @@ export class StateDatabase {
             counts.jobs = (await this.run('DELETE FROM jobs WHERE expires_at <= ?', now)).changes;
             counts.optOuts = (await this.run('DELETE FROM opt_outs WHERE expires_at <= ?', now)).changes;
             counts.uploads = (await this.run('DELETE FROM uploads WHERE expires_at <= ?', now)).changes;
+            counts.rtcMessages = (await this.run('DELETE FROM rtc_messages WHERE expires_at <= ?', now)).changes;
             counts.activeVoiceCalls = (await this.run('DELETE FROM active_voice_calls WHERE expires_at <= ?', now)).changes;
         });
         return counts;

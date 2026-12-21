@@ -72,6 +72,7 @@ async function shutdown(signal) {
         process.exit();
     }, 10000);
     forced.unref();
+    app.locals.rtcMessageRouter?.stop();
     app.locals.sfdcMessageBridge?.stop();
     // Work in flight gets a moment to finish and be recorded as done.
     await app.locals.sfdcMessageBridge?.settle();

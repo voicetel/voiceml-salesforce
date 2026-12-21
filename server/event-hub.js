@@ -4,8 +4,21 @@ function eventId(event) {
     return createHash('sha256').update(JSON.stringify(event)).digest('hex');
 }
 
-function streamKeyOf(eventStreamToken) {
-    return createHash('sha256').update(eventStreamToken || '').digest('hex');
+function liveKeyOf(value) {
+    if (value && typeof value === 'object') {
+        value = value.eventStreamToken;
+    }
+    return createHash('sha256').update(value || '').digest('hex');
+}
+
+function streamKeyOf(value) {
+    if (value && typeof value === 'object') {
+        if (value.eventStreamKey) {
+            return value.eventStreamKey;
+        }
+        value = value.eventStreamToken;
+    }
+    return createHash('sha256').update(value || '').digest('hex');
 }
 
 // The id of a delivered event is its number in the agent's log, which a
@@ -37,8 +50,9 @@ export class EventHub {
     // A browser reconnecting after a dropped connection sends the number of
     // the last event it received, and gets exactly what came after it.
     async register(session, res, isValid = async () => true, { lastEventId = null } = {}) {
-        const streamKey = streamKeyOf(session.eventStreamToken);
-        await this.#close(streamKey);
+        const liveKey = liveKeyOf(session);
+        const streamKey = streamKeyOf(session);
+        await this.#close(liveKey);
         res.status(200).set({
             'Content-Type': 'text/event-stream',
             'Cache-Control': 'no-cache, no-transform',
@@ -47,11 +61,11 @@ export class EventHub {
         });
         res.flushHeaders();
         res.write(': connected\n\n');
-        const stream = { res, heartbeat: null, sent: 0, persisted: 0 };
+        const stream = { res, heartbeat: null, sent: 0, persisted: 0, streamKey };
         // Registered before anything is awaited, so an event that arrives now is
         // written to the stream rather than left for the backlog below.
-        this.streams.set(streamKey, stream);
-        res.on('close', () => this.#close(streamKey));
+        this.streams.set(liveKey, stream);
+        res.on('close', () => this.#close(liveKey));
         try {
             const progress = await this.state.get('SELECT delivered_seq FROM event_streams WHERE stream_key = ?', streamKey);
             stream.persisted = progress?.delivered_seq ?? 0;
@@ -60,13 +74,13 @@ export class EventHub {
             const cursor = sequenceOf(lastEventId) ?? stream.persisted;
             const backlog = await this.state.all('SELECT seq, value FROM events WHERE stream_key = ? AND seq > ? ORDER BY seq', streamKey, cursor);
             for (const row of backlog) {
-                this.#send(streamKey, row.seq, this.state.open(row.value));
+                this.#send(liveKey, row.seq, this.state.open(row.value));
             }
         } catch (error) {
-            await this.#close(streamKey);
+            await this.#close(liveKey);
             throw error;
         }
-        if (this.streams.get(streamKey) !== stream) {
+        if (this.streams.get(liveKey) !== stream) {
             return;
         }
         stream.heartbeat = setInterval(() => {
@@ -74,9 +88,9 @@ export class EventHub {
                 .then(isValid)
                 .then((valid) => {
                     if (!valid) {
-                        this.#close(streamKey).catch(() => {});
+                        this.#close(liveKey).catch(() => {});
                     }
-                }, () => this.#close(streamKey).catch(() => {}));
+                }, () => this.#close(liveKey).catch(() => {}));
         }, this.heartbeatMs);
         stream.heartbeat.unref?.();
     }
@@ -87,9 +101,17 @@ export class EventHub {
         return Boolean(streamKey) && this.streams.has(streamKey);
     }
 
+    hasLiveSessionStream(session) {
+        return this.streams.has(liveKeyOf(session));
+    }
+
     // Ends the agent's stream and records how far along the log it was read.
     closeStream(eventStreamToken) {
-        return this.#close(streamKeyOf(eventStreamToken));
+        return this.#close(liveKeyOf(eventStreamToken));
+    }
+
+    closeAgent(session) {
+        return this.#close(liveKeyOf(session));
     }
 
     // Resolves once every stream has recorded how far its agent had been read.
@@ -98,13 +120,13 @@ export class EventHub {
     }
 
     closeSession(session) {
-        return this.closeStream(session.eventStreamToken);
+        return this.closeAgent(session);
     }
 
     // Keeps an event in the agent's log and returns its number, or null when
     // the same event is already there (a callback VoiceML retried).
     async record(session, event) {
-        const streamKey = streamKeyOf(session.eventStreamToken);
+        const streamKey = streamKeyOf(session);
         return this.state.transaction(async () => {
             await this.state.run('INSERT INTO event_streams (stream_key, last_seq, delivered_seq) VALUES (?, 0, 0) ON CONFLICT (stream_key) DO NOTHING', streamKey);
             const seq = (await this.state.get('UPDATE event_streams SET last_seq = last_seq + 1 WHERE stream_key = ? RETURNING last_seq', streamKey)).last_seq;
@@ -120,9 +142,9 @@ export class EventHub {
                 return null;
             }
             // An event already written to the stream is never sent again from the log.
-            const live = this.streams.get(streamKey);
+            const live = this.streams.get(liveKeyOf(session));
             if (live && live.sent > live.persisted) {
-                await this.#flush(streamKey, live);
+                await this.#flush(liveKeyOf(session), live);
             }
             // Bounded: only the newest events are kept for each agent.
             const beyond = await this.state.get('SELECT seq FROM events WHERE stream_key = ? ORDER BY seq DESC LIMIT 1 OFFSET ?', streamKey, this.maxEvents);
@@ -136,7 +158,7 @@ export class EventHub {
     // Writes an event to the agent's stream if it is connected. `seq` is the
     // event's number in the log, or null for one that is not kept there.
     deliver(session, event, seq = null) {
-        this.#send(streamKeyOf(session.eventStreamToken), seq, event);
+        this.#send(liveKeyOf(session), seq, event);
     }
 
     // Keeps the event in the agent's log, delivers it, and reports whether it
@@ -157,10 +179,10 @@ export class EventHub {
 
     // Events kept for the agent but not yet written to its stream.
     async pendingCount(session) {
-        const streamKey = streamKeyOf(session.eventStreamToken);
+        const streamKey = streamKeyOf(session);
         const progress = await this.state.get('SELECT delivered_seq FROM event_streams WHERE stream_key = ?', streamKey);
         // What a live stream has been read up to is only recorded when it closes.
-        const cursor = Math.max(progress?.delivered_seq ?? 0, this.streams.get(streamKey)?.sent ?? 0);
+        const cursor = Math.max(progress?.delivered_seq ?? 0, this.streams.get(liveKeyOf(session))?.sent ?? 0);
         const row = await this.state.get('SELECT COUNT(*) AS count FROM events WHERE stream_key = ? AND seq > ?', streamKey, cursor);
         return row?.count ?? 0;
     }
@@ -192,7 +214,7 @@ export class EventHub {
         if (!stream.res.writableEnded) {
             stream.res.end();
         }
-        await this.#flush(streamKey, stream);
+        await this.#flush(stream.streamKey, stream);
     }
 
     async #flush(streamKey, stream) {

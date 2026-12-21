@@ -101,7 +101,7 @@ describe('connector message lifecycle', () => {
     };
 
     it('serves carrier-supplied media as a download unless its type is known to be passive', async () => {
-        conversationStore.upsert(session.eventStreamToken, {
+        conversationStore.upsert(session.eventStreamKey, {
             type: 'message',
             sid: 'SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
             direction: 'inbound',
@@ -127,7 +127,7 @@ describe('connector message lifecycle', () => {
     });
 
     it('reuses a media grant while it lives instead of minting one per list', async () => {
-        conversationStore.upsert(session.eventStreamToken, {
+        conversationStore.upsert(session.eventStreamKey, {
             type: 'message',
             sid: 'SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
             direction: 'inbound',
@@ -201,7 +201,7 @@ describe('connector message lifecycle', () => {
         // Signed in three hours ago for a minute, and never logged out.
         const earlier = new SessionStore({ state, now: () => Date.now() - 3 * 3600 * 1000 });
         const stale = await earlier.create({ ...sessionCredentials(), accountSid: 'ACbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }, { ttlSeconds: 60 });
-        await conversationStore.upsert(stale.eventStreamToken, { ...row('e', '2026-12-08T12:00:00Z'), type: 'message' });
+        await conversationStore.upsert(stale.eventStreamKey, { ...row('e', '2026-12-08T12:00:00Z'), type: 'message' });
         // The live session stays within the lifetime.
         await list();
         await eventHub.publish({ eventStreamToken: 'stream-nobody-owns' }, { type: 'recording' });
@@ -211,7 +211,9 @@ describe('connector message lifecycle', () => {
         await utimes(old, past, past);
 
         expect(await app.locals.maintenance()).toEqual({ swept: 1, dropped: 1, expired: 1 });
-        expect(await conversationStore.list(stale.eventStreamToken)).toHaveLength(0);
+        // The agent's durable route retains late-callback threads independently
+        // of the expired browser session; an unowned stream is dropped.
+        expect(await conversationStore.list(stale.eventStreamKey)).toHaveLength(1);
         expect(await eventHub.pendingCount({ eventStreamToken: 'stream-nobody-owns' })).toBe(0);
         expect(await state.all('SELECT key FROM sessions')).toEqual([{ key: (await sessionStore.getByToken(session.sessionToken)).key }]);
         await expect(stat(old)).rejects.toThrow();

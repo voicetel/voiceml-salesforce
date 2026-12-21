@@ -1,0 +1,15 @@
+<template>
+    <template lwc:if={hasUrl}>
+        <iframe
+            class="utility-frame"
+            src={normalizedUrl}
+            title="VoiceML RTC Utility"
+            allow="microphone; camera"
+        ></iframe>
+    </template>
+    <template lwc:else>
+        <p class="utility-message">
+            Set the connector utility URL to the public HTTPS connector origin followed by /utility.
+        </p>
+    </template>
+</template>

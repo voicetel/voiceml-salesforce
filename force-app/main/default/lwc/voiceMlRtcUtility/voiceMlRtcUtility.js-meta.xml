@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<LightningComponentBundle xmlns="http://soap.sforce.com/2006/04/metadata">
+    <apiVersion>64.0</apiVersion>
+    <isExposed>true</isExposed>
+    <masterLabel>VoiceML RTC Utility</masterLabel>
+    <description>Controls the signed-in VoiceML RTC Device from the Salesforce console utility bar.</description>
+    <targets>
+        <target>lightning__UtilityBar</target>
+    </targets>
+    <targetConfigs>
+        <targetConfig targets="lightning__UtilityBar">
+            <property name="connectorUrl" type="String" label="Connector utility URL" required="true" />
+        </targetConfig>
+    </targetConfigs>
+</LightningComponentBundle>
