@@ -94,7 +94,7 @@ The following require credentials and infrastructure outside this repository and
 - A live pass proving VoiceML Message StatusCallback signatures against the connector validator (the platform signs them), required before delivery-receipt verification can pass.
 - Salesforce MessagingChannel, ConversationChannelDefinition, Interaction API, AgentWork, and Pub/Sub delivery.
 - Recording finalization and callback delivery for the actual VoiceML/TwiML call path, including any separately administered optional SIP-domain recording workflow.
-- Multi-replica behavior (the connector is single-replica) and production-scale load.
+- Production-scale load. Multi-replica deployment is unsupported.
 
 ## Live checklist
 
@@ -144,7 +144,7 @@ Use a scratch org and the platform’s dedicated real test numbers. Do not inven
 - [ ] Recording playback works in Salesforce, including seeking via HTTP Range, and fails after grant expiry.
 - [ ] Playback URLs and Salesforce/browser logs contain no REST key, raw agent access key, signing material, RTC token, TURN credential, or agent session token.
 - [ ] Final utterances appear once per track; partials do not become duplicate final messages.
-- [ ] Events arriving during an agent disconnect replay in order, and a browser that reconnects receives exactly what followed the last event it had.
+- [ ] During a browser disconnect, verify replay of retained events after `Last-Event-ID`. Check what happens if the session expires or the newest 1,000 retained events no longer cover the disconnect.
 - [ ] Restart the connector during a call: the agent stays signed in while its `VOICEML_AGENTS` binding remains unchanged, recording and transcript callbacks that arrive meanwhile are delivered on reconnect, and the Voice Call can still be completed. Validate the live call path rather than assuming restart recovery restores browser media.
 
 ### Messaging
@@ -156,11 +156,11 @@ Use a scratch org and the platform’s dedicated real test numbers. Do not inven
 - [ ] Reply from Salesforce through Pub/Sub and confirm the agent’s attachment is downloaded with OAuth, re-hosted, and sent as a repeated `MediaUrl`.
 - [ ] Confirm `sent`, `failed`, and `undelivered` do not produce acknowledgements; `delivered` produces exactly one, and SMS produces no read receipt.
 - [ ] Verify actual `sent`, `failed`, `delivered`, and `undelivered` callbacks against the connector’s HMAC validator with a dedicated test number.
-- [ ] Restart the connector while Salesforce is down; confirm an inbound message is forwarded exactly once when Salesforce is back, and that a Salesforce reply that was waiting is sent when an agent signs in.
+- [ ] Restart the connector while Salesforce is down; confirm a queued inbound message is forwarded when Salesforce returns, and a waiting reply is sent when an agent signs in. Exercise a full queue and an interrupted send separately; check operator logs for dropped jobs and check for repeated sends after ambiguous provider responses.
 
 ### Remaining production work
 
-- [ ] Live check of restart recovery with agents signed in: sessions, recording and media links, threads, queued events and Salesforce forwarding survive a restart, and nothing is delivered twice. (Covered by automated tests; not yet exercised on a deployed connector.)
+- [ ] Live check of restart recovery with agents signed in: verify unexpired sessions and links, retained events, threads and queued jobs. Check replay and deduplication under normal restart conditions. SQLite recovery does not guarantee exactly-once delivery to external services.
 - [ ] Exercise [agent provisioning and rotation](salesforce-setup.md#11-maintain-agent-access) with `npm run agents` on the deployed service. Confirm only the service user can read the file and verify the provider-side signing key, TwiML application and session callback configuration separately.
 - [ ] Validate any optional SIP-domain recording/transcription workflow separately, including offline transcription if that deployment requires it; it is not the browser RTC signalling architecture.
 - [ ] Verify transfer/conference/supervision against real VoiceML behavior before enabling those capabilities.

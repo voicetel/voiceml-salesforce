@@ -4,7 +4,7 @@
 
 ## Principle: the call graph lives on the platform, not in the browser
 
-The RTC SDK gives the browser one `Call` per leg and, like Twilio's Voice JS SDK, has no transfer or conference API. Transfer and conference are **application-level**: the backend changes what the platform does with the *customer's* leg, using the REST API and TwiML, exactly as hold music via `<Enqueue>` would be done for platforms without `Call.hold()`.
+The RTC SDK gives the browser one `Call` per leg. Its multi-call APIs can support call waiting, consult and swap when the transport supports them; this connector still handles one call at a time. The default transport reports transfer completion and three-way mixing as unsupported. The proposed transfer and conference design is **application-level**: the backend changes what the platform does with the customer's leg using REST and TwiML.
 
 The browser never redirects calls itself. It asks the connector backend, which:
 
