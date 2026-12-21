@@ -85,6 +85,41 @@ export class VoiceMLClient {
         return this.#json(session, `/Calls/${callSid}/Recordings`);
     }
 
+    getCall(session, callSid) {
+        requireSid(callSid, 'CA');
+        return this.#json(session, `/Calls/${callSid}`);
+    }
+
+    listCalls(session, query = {}) {
+        return this.#json(session, '/Calls', { query });
+    }
+
+    updateCall(session, callSid, form) {
+        requireSid(callSid, 'CA');
+        return this.#json(session, `/Calls/${callSid}`, { method: 'POST', form });
+    }
+
+    listConferences(session, query = {}) {
+        return this.#json(session, '/Conferences', { query });
+    }
+
+    createParticipant(session, conferenceSid, form) {
+        requireSid(conferenceSid, 'CF');
+        return this.#json(session, `/Conferences/${conferenceSid}/Participants`, { method: 'POST', form });
+    }
+
+    updateParticipant(session, conferenceSid, callSid, form) {
+        requireSid(conferenceSid, 'CF');
+        requireSid(callSid, 'CA');
+        return this.#json(session, `/Conferences/${conferenceSid}/Participants/${callSid}`, { method: 'POST', form });
+    }
+
+    removeParticipant(session, conferenceSid, callSid) {
+        requireSid(conferenceSid, 'CF');
+        requireSid(callSid, 'CA');
+        return this.#json(session, `/Conferences/${conferenceSid}/Participants/${callSid}`, { method: 'DELETE' });
+    }
+
     startRecording(session, callSid) {
         requireSid(callSid, 'CA');
         return this.#json(session, `/Calls/${callSid}/Recordings`, { method: 'POST', form: {} });

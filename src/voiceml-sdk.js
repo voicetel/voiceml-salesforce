@@ -13,6 +13,7 @@ import {
     LogoutResult,
     HoldToggleResult,
     MuteToggleResult,
+    ParticipantResult,
     Phone,
     PhoneContactsResult,
     RecordingToggleResult,
@@ -78,6 +79,9 @@ export class VoiceMLSdk {
         this.orphanCleanupTimeoutMs = orphanCleanupTimeoutMs;
         this.calls = new Map();
         this.sessions = new Map();
+        this.callControl = {
+            transfer: false, conference: false, supervisor: false,
+        };
         this.callCenterConfig = {};
         this.agentStatus = Constants.AGENT_STATUS.OFFLINE;
         this.agentConfig = {
@@ -174,7 +178,14 @@ export class VoiceMLSdk {
             return;
         }
         try {
-            const { iceServers } = await this.api.config();
+            const { iceServers, callControl } = await this.api.config();
+            if (callControl && typeof callControl === 'object') {
+                this.callControl = {
+                    transfer: Boolean(callControl.transfer),
+                    conference: Boolean(callControl.conference),
+                    supervisor: Boolean(callControl.supervisor),
+                };
+            }
             if (Array.isArray(iceServers) && iceServers.length > 0) {
                 this.softphone.updateIceServers(iceServers);
             }
@@ -331,6 +342,7 @@ export class VoiceMLSdk {
                 if (!this.#activateSoftphone()) {
                     throw new Error('VoiceML Device could not be activated');
                 }
+                await this.#refreshIceServers();
                 this.agentStatus = Constants.AGENT_STATUS.ONLINE;
                 return new InitResult({});
             } catch (error) {
@@ -386,6 +398,7 @@ export class VoiceMLSdk {
             if (!this.#activateSoftphone()) {
                 throw new Error('VoiceML Device could not be activated');
             }
+            await this.#refreshIceServers();
             this.agentStatus = Constants.AGENT_STATUS.ONLINE;
             this.#emit({
                 eventType: Constants.SHARED_EVENT_TYPE.LOGIN_RESULT,
@@ -552,9 +565,9 @@ export class VoiceMLSdk {
         return new VoiceCapabilitiesResult({
             hasMute: true,
             hasRecord: true,
-            hasMerge: false,
+            hasMerge: Boolean(this.callControl?.conference),
             hasSwap: Boolean(controls.swap),
-            hasBlindTransfer: false,
+            hasBlindTransfer: Boolean(this.callControl?.transfer),
             hasSignedRecordingUrl: true,
             supportsMos: false,
             hasSupervisorListenIn: false,
@@ -674,7 +687,17 @@ export class VoiceMLSdk {
         }
         if (providerCallId) {
             record.providerCallId = providerCallId;
+            this.#registerProviderCall(record);
         }
+    }
+
+    #registerProviderCall(record) {
+        if (!record.providerCallId || record.providerRegistered || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
+            return;
+        }
+        record.providerRegistered = true;
+        Promise.resolve(this.api.registerProviderCall?.(record.providerCallId, record.callId))
+            .catch((error) => this.reportError(error));
     }
 
     #voiceCallPayload(record, initiationMethod) {
@@ -982,6 +1005,109 @@ export class VoiceMLSdk {
         return this.#setHeld(call, false);
     }
 
+    async transferCall(call, target, { callerId, blind = true } = {}) {
+        const record = this.#record(call);
+        requireCondition(record.providerCallId, 'VoiceML Call SID is not available for transfer yet', Constants.VOICE_ERROR_TYPE.CAN_NOT_ADD_PARTICIPANT);
+        const result = await this.api.transferCall(record.providerCallId, {
+            to: target,
+            callerId: callerId || this.agent?.callerId,
+            vendorCallKey: record.callId,
+        });
+        if (blind) {
+            record.suppressProviderHangup = true;
+            await this.finalizeCall(record, TERMINAL_REASON);
+        }
+        return result;
+    }
+
+    async startConference(call) {
+        const record = this.#record(call);
+        requireCondition(record.providerCallId, 'VoiceML Call SID is not available for conference yet', Constants.VOICE_ERROR_TYPE.CAN_NOT_CONFERENCE);
+        const result = await this.api.startConference(record.providerCallId, record.callId);
+        record.conferenceId = result.conferenceSid || result.conferenceName;
+        record.phoneCall.callInfo.conferenceEnabled = true;
+        return result;
+    }
+
+    async addConferenceParticipant(call, target, { muted = false } = {}) {
+        const record = this.#record(call);
+        const conferenceId = record.conferenceId;
+        requireCondition(conferenceId, 'This call is not in a conference yet', Constants.VOICE_ERROR_TYPE.CAN_NOT_ADD_PARTICIPANT);
+        return this.api.addConferenceParticipant(conferenceId, {
+            to: target,
+            from: this.agent?.callerId,
+            muted,
+        });
+    }
+
+    async updateConferenceParticipant(call, participantCallSid, updates) {
+        const record = this.#record(call);
+        const conferenceId = record.conferenceId;
+        requireCondition(conferenceId, 'This call is not in a conference yet', Constants.VOICE_ERROR_TYPE.CAN_NOT_UPDATE_CALL);
+        return this.api.updateConferenceParticipant(conferenceId, participantCallSid, updates);
+    }
+
+    async removeConferenceParticipant(call, participantCallSid) {
+        const record = this.#record(call);
+        const conferenceId = record.conferenceId;
+        requireCondition(conferenceId, 'This call is not in a conference yet', Constants.VOICE_ERROR_TYPE.CAN_NOT_HANGUP_PARTICIPANT);
+        return this.api.removeConferenceParticipant(conferenceId, participantCallSid);
+    }
+
+    async superviseCall(call, { mode, supervisorIdentity, from } = {}) {
+        const record = this.#record(call);
+        const conferenceId = record.conferenceId;
+        requireCondition(conferenceId, 'This call is not in a conference yet', Constants.VOICE_ERROR_TYPE.CAN_NOT_SUPERVISE_CALL);
+        return this.api.superviseCall(record.providerCallId, {
+            conferenceId, mode, supervisorIdentity, from: from || this.agent?.callerId,
+        });
+    }
+
+    async addParticipant(contact, parentCall, isBlindTransfer = true) {
+        const record = this.#record(parentCall);
+        const destination = contact?.phoneNumber || contact?.number;
+        if (isBlindTransfer) {
+            await this.transferCall(record.phoneCall, destination, { blind: true });
+            return new ParticipantResult({
+                initialCallHasEnded: true,
+                callInfo: record.phoneCall.callInfo,
+                callAttributes: record.phoneCall.callAttributes,
+                phoneNumber: destination,
+                callId: record.callId,
+                contact,
+            });
+        }
+        if (!record.conferenceId) {
+            await this.startConference(record.phoneCall);
+        }
+        await this.addConferenceParticipant(record.phoneCall, destination);
+        return new ParticipantResult({
+            initialCallHasEnded: false,
+            callInfo: record.phoneCall.callInfo,
+            callAttributes: record.phoneCall.callAttributes,
+            phoneNumber: destination,
+            callId: record.callId,
+            contact,
+        });
+    }
+
+    async conference(calls = []) {
+        const record = this.#record(calls?.[0]);
+        const joined = [];
+        for (const call of calls || []) {
+            const item = this.#record(call);
+            if (!item.conferenceId) {
+                await this.startConference(item.phoneCall);
+            }
+            joined.push(item.phoneCall);
+        }
+        return new HoldToggleResult({
+            calls: joined.length ? joined : [record.phoneCall],
+            isCustomerOnHold: false,
+            isCallMerged: true,
+        });
+    }
+
     async getAudioDiagnostics(options = {}) {
         return this.softphone.getAudioDiagnostics(options);
     }
@@ -1010,10 +1136,12 @@ export class VoiceMLSdk {
     }
 
     async getRtcCapabilities() {
-        return this.softphone.getRtcCapabilities?.() || {
+        await this.#refreshIceServers();
+        const capabilities = await (this.softphone.getRtcCapabilities?.() || {
             ...(this.softphone.capabilities || {}),
             meeting: this.softphone.meetingCapabilities || {},
-        };
+        });
+        return { ...capabilities, callControl: { ...this.callControl } };
     }
 
     async #setHeld(call, onHold) {

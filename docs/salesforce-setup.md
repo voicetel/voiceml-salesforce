@@ -185,6 +185,9 @@ VOICEML_AGENTS=
 VOICEML_AGENTS_FILE=data/agents.json
 CALLBACK_ROUTE_TTL_SECONDS=2592000
 OPERATOR_API_TOKEN=
+VOICEML_TRANSFER_ENABLED=false
+VOICEML_CONFERENCE_ENABLED=false
+VOICEML_SUPERVISOR_ENABLED=false
 VOICEML_ALLOWED_ACCOUNT_SIDS=REPLACE_WITH_VOICEML_ACCOUNT_SID
 VOICEML_ALLOWED_BASE_URLS=https://voiceml.voicetel.com
 SOFTPHONE_WSS_ORIGINS=wss://REPLACE_WITH_ACTUAL_EDGE_HOST:8443
@@ -349,7 +352,7 @@ If either call fails, record the UTC time, direction, browser version, connector
 
 ### Recording and transcription
 
-Obtain recording consent and confirm retention rules first. In the embedded login page after sign-in, expand **VoiceML callback configuration**. Use the URL for that agent in the VoiceML application that owns the call. For the standalone session, the `/messages` page also shows its callback URL. The callback route is now stable for the agent's account and identity for `CALLBACK_ROUTE_TTL_SECONDS` (30 days by default), including across logout, session expiry and connector restarts; re-signing in refreshes the sealed tenant credential used to verify callbacks. Do not share one callback URL across different agents.
+Obtain recording consent and confirm retention rules first. In the embedded login page after sign-in, expand **VoiceML callback configuration**. Use the URL for that agent in the VoiceML application that owns the call. For the standalone session, the `/messages` page also shows its callback URL. The callback route is now stable for the agent's account and identity for `CALLBACK_ROUTE_TTL_SECONDS` (30 days by default), including across logout, session expiry and connector restarts; re-signing in refreshes the sealed tenant credential used to verify callbacks. Do not share one callback URL across different agents. Leave `VOICEML_TRANSFER_ENABLED`, `VOICEML_CONFERENCE_ENABLED` and `VOICEML_SUPERVISOR_ENABLED` false until the VoiceML prerequisites in the [transfer and conference design](transfer-conference-design.md) pass live tests; enabling them exposes the capability-gated transfer/conference controls in Salesforce and the console utility.
 
 | VoiceML operation | Callback field |
 | --- | --- |

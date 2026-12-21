@@ -44,6 +44,7 @@ export function createUtilityBridge({ sdk, softphone, channel = globalThis.Broad
         isMuted: Boolean(call.callInfo?.isMuted),
         isOnHold: Boolean(call.callInfo?.isOnHold),
         holdEnabled: Boolean(call.callInfo?.holdEnabled),
+        conferenceEnabled: Boolean(call.callInfo?.conferenceEnabled),
     });
     const actions = {
         async state() {
@@ -102,6 +103,40 @@ export function createUtilityBridge({ sdk, softphone, channel = globalThis.Broad
             const result = await sdk.stopVideo(call);
             stopVideoRelay();
             return result;
+        },
+        transfer: (args) => {
+            const call = findCall(args?.callId) || activeCall();
+            if (!call) throw new Error('No active call to transfer');
+            return sdk.transferCall(call, args?.destination, { blind: args?.blind !== false });
+        },
+        conference: (args) => {
+            const call = findCall(args?.callId) || activeCall();
+            if (!call) throw new Error('No active call for conference');
+            return sdk.startConference(call);
+        },
+        'add-participant': (args) => {
+            const call = findCall(args?.callId) || activeCall();
+            if (!call) throw new Error('No active call for conference');
+            return sdk.addConferenceParticipant(call, args?.destination, { muted: args?.muted === true });
+        },
+        'update-participant': (args) => {
+            const call = findCall(args?.callId) || activeCall();
+            if (!call) throw new Error('No active call for conference');
+            return sdk.updateConferenceParticipant(call, args?.participantCallSid, {
+                hold: args?.hold, muted: args?.muted,
+            });
+        },
+        'remove-participant': (args) => {
+            const call = findCall(args?.callId) || activeCall();
+            if (!call) throw new Error('No active call for conference');
+            return sdk.removeConferenceParticipant(call, args?.participantCallSid);
+        },
+        supervise: (args) => {
+            const call = findCall(args?.callId) || activeCall();
+            if (!call) throw new Error('No active call to supervise');
+            return sdk.superviseCall(call, {
+                mode: args?.mode, supervisorIdentity: args?.supervisorIdentity,
+            });
         },
         'send-text': (args) => softphone.sendText(args?.to, args?.text, args?.id ? { id: args.id } : {}),
         'mark-read': (args) => softphone.markTextRead(args),

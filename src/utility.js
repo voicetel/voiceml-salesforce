@@ -16,12 +16,20 @@ const elements = {
     videoStart: document.getElementById('video-start'),
     videoStop: document.getElementById('video-stop'),
     videoStatus: document.getElementById('video-status'),
+    callControlStatus: document.getElementById('call-control-status'),
+    conferenceParticipant: document.getElementById('conference-participant'),
+    transfer: document.getElementById('transfer'),
+    startConference: document.getElementById('start-conference'),
+    addParticipant: document.getElementById('add-participant'),
+    holdParticipant: document.getElementById('hold-participant'),
+    removeParticipant: document.getElementById('remove-participant'),
     videoPanel: document.getElementById('video-panel'),
     localVideo: document.getElementById('local-video'),
     remoteVideo: document.getElementById('remote-video'),
 };
 const client = createUtilityClient();
 let state = null;
+let activeConferenceId = null;
 const mediaWorker = typeof SharedWorker === 'function'
     ? new SharedWorker('/utility-media-relay.js', { name: 'voiceml-utility-media' }) : null;
 mediaWorker?.port.start();
@@ -84,6 +92,17 @@ function render() {
     elements.videoStatus.textContent = videoSupported
         ? 'Camera video can be added to an open call.'
         : state?.capabilities?.meeting?.video?.reason || 'Video is not supported by this browser or transport.';
+    const callControl = state?.capabilities?.callControl || {};
+    elements.transfer.disabled = !hasCall || !callControl.transfer;
+    elements.startConference.disabled = !hasCall || !callControl.conference;
+    elements.addParticipant.disabled = !hasCall || !callControl.conference || !activeConferenceId;
+    elements.holdParticipant.disabled = !hasCall || !callControl.conference || !activeConferenceId || !elements.conferenceParticipant.value.trim();
+    elements.removeParticipant.disabled = !hasCall || !callControl.conference || !activeConferenceId || !elements.conferenceParticipant.value.trim();
+    elements.callControlStatus.textContent = !hasCall
+        ? 'Connect a call first.'
+        : !callControl.transfer && !callControl.conference
+            ? 'Transfer and conference are disabled until the provider prerequisites pass live validation.'
+            : `${callControl.transfer ? 'Transfer' : ''}${callControl.transfer && callControl.conference ? ' · ' : ''}${callControl.conference ? 'Conference' : ''} enabled${activeConferenceId ? ` · conference ${activeConferenceId}` : ''}.`;
     elements.calls.replaceChildren();
     if (!state?.calls?.length) {
         elements.calls.textContent = 'No active calls.';
@@ -137,6 +156,20 @@ elements.consult.addEventListener('click', () => run('consult', { destination: e
 elements.cancelConsult.addEventListener('click', () => run('cancel-consult'));
 elements.videoStart.addEventListener('click', () => run('start-video'));
 elements.videoStop.addEventListener('click', () => run('stop-video'));
+elements.transfer.addEventListener('click', () => run('transfer', { destination: elements.destination.value.trim(), blind: true }));
+elements.startConference.addEventListener('click', async () => {
+    const result = await run('conference');
+    activeConferenceId = result?.conferenceSid || result?.conferenceName || null;
+    render();
+});
+elements.addParticipant.addEventListener('click', () => run('add-participant', { destination: elements.destination.value.trim() }));
+elements.holdParticipant.addEventListener('click', () => run('update-participant', {
+    participantCallSid: elements.conferenceParticipant.value.trim(), hold: true,
+}));
+elements.removeParticipant.addEventListener('click', () => run('remove-participant', {
+    participantCallSid: elements.conferenceParticipant.value.trim(),
+}));
+elements.conferenceParticipant.addEventListener('input', render);
 refresh().catch(showError);
 const timer = setInterval(() => { if (!document.hidden) refresh().catch(() => {}); }, 4000);
 window.addEventListener('pagehide', () => {

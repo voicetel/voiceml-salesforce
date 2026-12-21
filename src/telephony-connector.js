@@ -34,8 +34,10 @@ export class VoiceMLTelephonyConnector extends TelephonyConnector {
     getAudioDevices() { return this.sdk.getAudioDevices(); }
 
     swap(callToHold, callToResume) { return this.sdk.swap(callToHold, callToResume); }
-    conference() { unsupported('Ad hoc conferences', VOICE_ERROR_TYPE.CAN_NOT_CONFERENCE); }
-    addParticipant() { unsupported('Adding participants', VOICE_ERROR_TYPE.CAN_NOT_ADD_PARTICIPANT); }
+    conference(calls) { return this.sdk.conference(calls); }
+    addParticipant(contact, parentCall, isBlindTransfer) {
+        return this.sdk.addParticipant(contact, parentCall, isBlindTransfer);
+    }
     superviseCall() { unsupported('Supervisor listen-in', VOICE_ERROR_TYPE.CAN_NOT_SUPERVISE_CALL); }
     supervisorDisconnect() { unsupported('Supervisor disconnect', VOICE_ERROR_TYPE.CAN_NOT_DISCONNECT_SUPERVISOR); }
     supervisorBargeIn() { unsupported('Supervisor barge-in', VOICE_ERROR_TYPE.CAN_NOT_BARGE_IN_SUPERVISOR); }

@@ -138,6 +138,54 @@ export class ConnectorApi {
         });
     }
 
+    registerProviderCall(callSid, vendorCallKey) {
+        return this.request(`/voiceml/calls/${encodeURIComponent(callSid)}/register`, {
+            method: 'POST',
+            body: { vendorCallKey },
+        });
+    }
+
+    transferCall(callSid, { to, callerId, vendorCallKey }) {
+        return this.request(`/voiceml/calls/${encodeURIComponent(callSid)}/transfer`, {
+            method: 'POST',
+            body: { to, callerId, vendorCallKey },
+        });
+    }
+
+    startConference(callSid, vendorCallKey) {
+        return this.request(`/voiceml/calls/${encodeURIComponent(callSid)}/conference`, {
+            method: 'POST',
+            body: { vendorCallKey },
+        });
+    }
+
+    addConferenceParticipant(conferenceId, { to, from, muted }) {
+        return this.request(`/voiceml/conferences/${encodeURIComponent(conferenceId)}/participants`, {
+            method: 'POST',
+            body: { to, from, muted },
+        });
+    }
+
+    updateConferenceParticipant(conferenceId, callSid, { hold, muted }) {
+        return this.request(`/voiceml/conferences/${encodeURIComponent(conferenceId)}/participants/${encodeURIComponent(callSid)}`, {
+            method: 'POST',
+            body: { hold, muted },
+        });
+    }
+
+    removeConferenceParticipant(conferenceId, callSid) {
+        return this.request(`/voiceml/conferences/${encodeURIComponent(conferenceId)}/participants/${encodeURIComponent(callSid)}`, {
+            method: 'DELETE',
+        });
+    }
+
+    superviseCall(callSid, { conferenceId, mode, supervisorIdentity, from }) {
+        return this.request(`/voiceml/calls/${encodeURIComponent(callSid)}/supervise`, {
+            method: 'POST',
+            body: { conferenceId, mode, supervisorIdentity, from },
+        });
+    }
+
     createRecordingLink({ recordingSid, callSid, callId }) {
         return this.request('/voiceml/recording-links', {
             method: 'POST',

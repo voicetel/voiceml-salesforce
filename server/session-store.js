@@ -8,6 +8,8 @@ const ACTIVITY_INTERVAL_MS = 30000;
 // What a session may record that it created.
 export const VOICE_CALL = 'voiceCall';
 export const VENDOR_CALL_KEY = 'vendorCallKey';
+export const CALL_SID = 'providerCallSid';
+export const CONFERENCE = 'conference';
 
 function digest(value) {
     return createHash('sha256').update(value || '').digest();

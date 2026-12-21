@@ -95,6 +95,42 @@ describe('RTC SDK extended controls', () => {
         expect(api.createVoiceCall).toHaveBeenCalledTimes(2);
     });
 
+    it('gates and wires blind transfer, conference and participant controls', async () => {
+        const { sdk, softphone, api } = context;
+        api.config.mockResolvedValue({
+            iceServers: [],
+            callControl: { transfer: true, conference: true, supervisor: true },
+        });
+        await sdk.getRtcCapabilities();
+        expect(sdk.getVoiceCapabilities()).toMatchObject({ hasBlindTransfer: true, hasMerge: true });
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        await sdk.handleConnected({ sessionId: 'rtc-outbound-1', providerCallId: CALL_SID });
+        const call = sdk.getActiveCalls().activeCalls[0];
+        expect(api.registerProviderCall).toHaveBeenCalledWith(CALL_SID, 'scv-test-1');
+        await sdk.transferCall(call, '+18025550100');
+        expect(api.transferCall).toHaveBeenCalledWith(CALL_SID, {
+            to: '+18025550100', callerId: expect.any(String), vendorCallKey: 'scv-test-1',
+        });
+        expect(sdk.getActiveCalls().activeCalls).toHaveLength(0);
+
+        softphone.dial.mockResolvedValueOnce({ sessionId: 'rtc-outbound-2', providerCallId: null });
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        const second = sdk.getActiveCalls().activeCalls[0];
+        sdk.calls.get('scv-test-2').providerCallId = CALL_SID;
+        const conference = await sdk.startConference(second);
+        expect(api.startConference).toHaveBeenCalledWith(CALL_SID, 'scv-test-2');
+        expect(conference.conferenceSid).toBeTruthy();
+        expect(second.callInfo.conferenceEnabled).toBe(true);
+        await sdk.addConferenceParticipant(second, '+18025550101');
+        expect(api.addConferenceParticipant).toHaveBeenCalledWith(conference.conferenceSid, expect.objectContaining({ to: '+18025550101' }));
+        await sdk.updateConferenceParticipant(second, 'CA33333333333333333333333333333333', { hold: true });
+        expect(api.updateConferenceParticipant).toHaveBeenCalledWith(conference.conferenceSid, 'CA33333333333333333333333333333333', { hold: true });
+        await sdk.removeConferenceParticipant(second, 'CA33333333333333333333333333333333');
+        expect(api.removeConferenceParticipant).toHaveBeenCalledOnce();
+        await sdk.superviseCall(second, { mode: 'listen', supervisorIdentity: 'supervisor_1' });
+        expect(api.superviseCall).toHaveBeenCalledWith(CALL_SID, expect.objectContaining({ conferenceId: conference.conferenceSid, mode: 'listen' }));
+    });
+
     it('routes hardware controls, diagnostics, video and RTC text commands', async () => {
         const { sdk, softphone, api } = context;
         await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });

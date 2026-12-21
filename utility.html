@@ -32,6 +32,19 @@
                     <button id="cancel-consult" type="button" disabled>Cancel consult</button>
                 </div>
             </section>
+            <section aria-label="Transfer and conference">
+                <h2>Transfer and conference</h2>
+                <div id="call-control-status" class="hint">Transfer and conference require provider validation and deployment enablement.</div>
+                <label for="conference-participant">Conference participant Call SID (optional)</label>
+                <input id="conference-participant" autocomplete="off" placeholder="CA…" />
+                <div class="call-controls">
+                    <button id="transfer" type="button" disabled>Blind transfer</button>
+                    <button id="start-conference" type="button" disabled>Start conference</button>
+                    <button id="add-participant" type="button" disabled>Add participant</button>
+                    <button id="hold-participant" type="button" disabled>Hold participant</button>
+                    <button id="remove-participant" type="button" disabled>Remove participant</button>
+                </div>
+            </section>
             <section aria-label="Video">
                 <h2>Video</h2>
                 <div id="video-status" class="hint">Video is available after an active call connects.</div>

@@ -12,6 +12,8 @@ export const VOICE_ERROR_TYPE = Object.freeze(Object.fromEntries(
         'CAN_NOT_SWAP_PARTICIPANTS',
         'CAN_NOT_CONFERENCE',
         'CAN_NOT_ADD_PARTICIPANT',
+        'CAN_NOT_HANGUP_PARTICIPANT',
+        'CAN_NOT_UPDATE_CALL',
         'CAN_NOT_SUPERVISE_CALL',
         'CAN_NOT_DISCONNECT_SUPERVISOR',
         'CAN_NOT_BARGE_IN_SUPERVISOR',

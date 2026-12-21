@@ -6,6 +6,7 @@ import compression from 'compression';
 import express from 'express';
 import multer from 'multer';
 import { createAccessToken, validateAccessTokenConfig } from './access-token.js';
+import { CallControlService } from './call-control.js';
 import { ConversationStore } from './conversation-store.js';
 import { agentSipOrigin, DEFAULT_ICE_SERVERS } from './config.js';
 import { EventHub } from './event-hub.js';
@@ -19,7 +20,7 @@ import { SfdcMessageBridge } from './sfdc-message-bridge.js';
 import { SfdcMessagingClient } from './sfdc-messaging-client.js';
 import { SfdcOAuthClient } from './sfdc-oauth-client.js';
 import { SfdcPubSubClient } from './sfdc-pubsub-client.js';
-import { SessionStore, VENDOR_CALL_KEY, VOICE_CALL } from './session-store.js';
+import { CALL_SID, CONFERENCE, SessionStore, VENDOR_CALL_KEY, VOICE_CALL } from './session-store.js';
 import { TurnCredentialService } from './turn-credentials.js';
 import { VoiceMLClient } from './voiceml-client.js';
 import { normalizeVoiceMLWebhook, verifyVoiceMLSignature } from './voiceml-events.js';
@@ -323,6 +324,7 @@ export function createApp({
     const app = express();
     app.disable('x-powered-by');
     app.locals.rtcMessageRouter = new RtcMessageRouter({ eventHub, timeoutMs: config.rtcMessageTimeoutMs });
+    app.locals.callControl = new CallControlService({ voicemlClient, config });
     if (config.trustProxy !== null && config.trustProxy !== undefined && config.trustProxy !== false) {
         try {
             app.set('trust proxy', config.trustProxy);
@@ -587,6 +589,7 @@ export function createApp({
         res.json({
             iceServers: await resolveIceServers(),
             mediaMaxBytes: config.mediaMaxBytes > 0 ? config.mediaMaxBytes : 1048576,
+            callControl: app.locals.callControl?.enabled || {},
         });
     }));
 
@@ -1005,6 +1008,100 @@ export function createApp({
         }
         await requireOwnedCallKey(req);
         send(res, await scvClient.sendRealtimeTranscript(tenantFor(supplied), req.params.vendorCallKey, events));
+    }));
+
+    const requireOwnedCallSid = async (req) => {
+        requireSid(req.params.callSid, 'CA');
+        if (!(await sessionStore.owns(req.voicemlSession, CALL_SID, req.params.callSid))) {
+            throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
+        }
+    };
+    const requireOwnedConference = async (req) => {
+        const conferenceId = req.params.conferenceId || req.body?.conferenceId;
+        if (typeof conferenceId !== 'string' || !(await sessionStore.owns(req.voicemlSession, CONFERENCE, conferenceId))) {
+            throw new HttpError(404, 'Conference was not created by this session', { code: 'CONFERENCE_NOT_FOUND' });
+        }
+        return conferenceId;
+    };
+
+    app.post('/api/voiceml/calls/:callSid/register', authenticate, route(async (req, res) => {
+        requireSid(req.params.callSid, 'CA');
+        requireFields(req.body, ['vendorCallKey']);
+        if (!(await sessionStore.owns(req.voicemlSession, VENDOR_CALL_KEY, req.body.vendorCallKey))) {
+            throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
+        }
+        await sessionStore.own(req.voicemlSession, CALL_SID, req.params.callSid);
+        res.json({ success: true });
+    }));
+
+    app.post('/api/voiceml/calls/:callSid/transfer', authenticate, route(async (req, res) => {
+        await requireOwnedCallSid(req);
+        if (req.body?.vendorCallKey !== undefined && !(await sessionStore.owns(req.voicemlSession, VENDOR_CALL_KEY, req.body.vendorCallKey))) {
+            throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
+        }
+        res.json(await app.locals.callControl.transfer(req.voicemlSession, {
+            agentCallSid: req.params.callSid,
+            to: req.body?.to,
+            callerId: req.body?.callerId,
+        }));
+    }));
+
+    app.post('/api/voiceml/calls/:callSid/conference', authenticate, route(async (req, res) => {
+        await requireOwnedCallSid(req);
+        requireFields(req.body, ['vendorCallKey']);
+        if (!(await sessionStore.owns(req.voicemlSession, VENDOR_CALL_KEY, req.body.vendorCallKey))) {
+            throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
+        }
+        const result = await app.locals.callControl.conference(req.voicemlSession, {
+            agentCallSid: req.params.callSid,
+            vendorCallKey: req.body.vendorCallKey,
+        });
+        await sessionStore.own(req.voicemlSession, CONFERENCE, result.conferenceName);
+        if (result.conferenceSid) {
+            await sessionStore.own(req.voicemlSession, CONFERENCE, result.conferenceSid);
+        }
+        res.json(result);
+    }));
+
+    app.post('/api/voiceml/conferences/:conferenceId/participants', authenticate, route(async (req, res) => {
+        const conferenceId = await requireOwnedConference(req);
+        res.status(201).json(await app.locals.callControl.addParticipant(req.voicemlSession, {
+            conferenceId,
+            to: req.body?.to,
+            from: req.body?.from,
+            muted: req.body?.muted === true,
+        }));
+    }));
+
+    app.post('/api/voiceml/conferences/:conferenceId/participants/:callSid', authenticate, route(async (req, res) => {
+        const conferenceId = await requireOwnedConference(req);
+        requireSid(req.params.callSid, 'CA');
+        res.json(await app.locals.callControl.updateParticipant(req.voicemlSession, {
+            conferenceId,
+            callSid: req.params.callSid,
+            hold: req.body?.hold,
+            muted: req.body?.muted,
+        }));
+    }));
+
+    app.delete('/api/voiceml/conferences/:conferenceId/participants/:callSid', authenticate, route(async (req, res) => {
+        const conferenceId = await requireOwnedConference(req);
+        requireSid(req.params.callSid, 'CA');
+        res.json(await app.locals.callControl.removeParticipant(req.voicemlSession, {
+            conferenceId,
+            callSid: req.params.callSid,
+        }));
+    }));
+
+    app.post('/api/voiceml/calls/:callSid/supervise', authenticate, route(async (req, res) => {
+        await requireOwnedCallSid(req);
+        const conferenceId = await requireOwnedConference(req);
+        res.status(201).json(await app.locals.callControl.supervise(req.voicemlSession, {
+            conferenceId,
+            mode: req.body?.mode,
+            supervisorIdentity: req.body?.supervisorIdentity,
+            from: req.body?.from,
+        }));
     }));
 
     app.post('/api/voiceml/calls/:callSid/recordings', authenticate, route(async (req, res) => {

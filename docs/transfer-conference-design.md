@@ -1,6 +1,6 @@
 # Design: transfer, conference and supervision
 
-**Status: proposal, not implemented.** Transfer, conference and supervision stay disabled (`hasBlindTransfer`, `hasSupervisorListenIn`, `hasSupervisorBargeIn` and the `addParticipant`/`conference`/`swap`/`supervise*` entry points throw typed errors). This document describes how to add them and what has to be confirmed against VoiceML first.
+**Status: implementation present behind opt-in flags; live provider confirmation still required.** `CallControlService`, the authenticated transfer/conference/participant/supervision routes, the `addParticipant`/`conference` connector wiring and the console utility controls implement the application-level design below. `VOICEML_TRANSFER_ENABLED`, `VOICEML_CONFERENCE_ENABLED` and `VOICEML_SUPERVISOR_ENABLED` default to `false`; keep them off until every blocking prerequisite below passes against VoiceML. The native `swap` control is already capability-gated separately. The SDK's default transport still reports `completeConsultTransfer`/`startThreeWay` unsupported; those paths use these application-level APIs only when enabled.
 
 ## Principle: the call graph lives on the platform, not in the browser
 
