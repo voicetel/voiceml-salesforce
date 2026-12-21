@@ -12,10 +12,12 @@ With Node 22.13+ and dependencies installed, run:
 
 ```bash
 npx playwright install --with-deps chromium --only-shell
-npm run verify
+npm run verify:latest
 ```
 
-Pushes and pull requests run `verify`: lint, Vitest, production build and a Chromium check of the built pages served by Express. The browser test uses an in-memory database, disposable credentials, a simulated REST response and a WebSocket registrar inside Playwright. It checks rejected credentials, standalone registration through the bundled RTC SDK, the per-identity tab lock (a duplicated tab does not register or mint a token, then takes over once the first tab closes), redirect, browser storage, logout and server-side revocation. A simulated Salesforce parent loads both frames to verify the login acknowledgement and credential clearing. The embedded event stream is stubbed. No service credentials are required. `npm run check` still works without Chromium.
+On pushes, pull requests and a daily schedule, CI fetches `@voicetel.com/voiceml-rtc@latest` directly from npm, prints the resolved version and runs lint, Vitest, the production build and Chromium checks. Unit tests check the real SDK’s calling API and error codes as well as the connector’s behavior with fakes. Installation fails if npm cannot resolve the SDK and its peer dependencies. `npm ci` alone installs the committed lockfile snapshot; `npm run verify:latest` refreshes just the SDK in the working install without updating that snapshot. `npm run verify` tests whatever is already installed.
+
+The browser test uses an in-memory database, disposable credentials, a simulated REST response and a WebSocket registrar inside Playwright. It checks rejected credentials, standalone registration through the bundled RTC SDK, the per-identity tab lock, redirect, browser storage, logout and server-side revocation. A simulated Salesforce parent loads both frames to verify the login acknowledgement and credential clearing. The embedded event stream is stubbed. No service credentials are required. `npm run check` still works without Chromium.
 
 ### Opt-in staging verification
 

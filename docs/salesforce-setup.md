@@ -26,12 +26,12 @@ npm --version
 openssl version
 npm ci
 npx playwright install chromium --only-shell
-npm run verify
+npm run verify:latest
 ```
 
 On a Linux runner missing browser libraries, use `npx playwright install --with-deps chromium --only-shell` with permission to install OS packages. `npm run check` covers lint, tests and build without the browser.
 
-**Checkpoint:** `npm run verify` exits successfully after the embedded login check. It builds `dist/` and uses simulated services. No `.env`, Salesforce login or VoiceML credentials are needed. This is the stopping point for an offline evaluation.
+**Checkpoint:** `npm run verify:latest` prints the SDK version being tested and exits successfully after the embedded login check. It fetches the current SDK, builds `dist/` and uses simulated services. No `.env`, Salesforce login or VoiceML credentials are needed. This is the stopping point for an evaluation without live services.
 
 ### Gather these before continuing
 
@@ -200,7 +200,7 @@ See the [environment reference](../README.md#configure-the-connector) for TTLs, 
 
 ## 6. Start the service and check HTTPS
 
-Use the build from step 1. If the service runs on another host, install the same revision there with `npm ci` and `npm run build`. Run from the directory containing `.env`.
+Use the build and dependencies from step 1 together. If you build on another host, use the same source revision and repeat step 1; npm may have published a newer SDK in the meantime. Run from the directory containing `.env`.
 
 ```bash
 npm start

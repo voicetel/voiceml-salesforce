@@ -2,9 +2,9 @@
 
 **A self-hosted VoiceML partner-telephony and messaging connector for Salesforce, with official VoiceML RTC SDK WebRTC calling, Voice Call records, recording playback, transcription events, and SMS/MMS conversations.**
 
-This repository connects Salesforce Omni-Channel and Service Cloud Messaging to VoiceML without Twilio Flex, TaskRouter, or Salesforce’s simulated telephony demo. Agents work in Salesforce’s standard softphone and messaging UIs, or the included standalone conversation UI. Browser voice signalling and WebRTC media are owned by the official `@voicetel.com/voiceml-rtc` 0.4.2 `Device`/`Call` SDK and travel directly between the agent’s browser and VoiceML; Express does not proxy SIP signalling or WebRTC media. SMS/MMS uses VoiceML’s Twilio-compatible Messages API and signed event callbacks.
+This repository connects Salesforce Omni-Channel and Service Cloud Messaging to VoiceML without Twilio Flex, TaskRouter, or Salesforce’s simulated telephony demo. Agents work in Salesforce’s standard softphone and messaging UIs, or the included standalone conversation UI. Browser voice signalling and WebRTC media are owned by the official `@voicetel.com/voiceml-rtc` `Device`/`Call` SDK and travel directly between the agent’s browser and VoiceML; Express does not proxy SIP signalling or WebRTC media. SMS/MMS uses VoiceML’s Twilio-compatible Messages API and signed event callbacks.
 
-![Version](https://img.shields.io/badge/version-0.3.0-blue)
+![Version](https://img.shields.io/badge/version-0.3.1-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A522.13-blue)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause-green)
 ![Tests](https://img.shields.io/badge/tests-run%20npm%20test-blue)
@@ -58,7 +58,7 @@ There are separate integration planes. Keeping them distinct is important: repla
          ▼
  VoiceML browser connector (this repository)
          │
-         ├── official @voicetel.com/voiceml-rtc 0.4.2 Device/Call API
+         ├── official @voicetel.com/voiceml-rtc Device/Call API
          │        SDK-owned WSS signalling + WebRTC audio (Opus-first)
          │        sip.js 0.21.2 is only the SDK's exact peer dependency
          │
@@ -140,7 +140,7 @@ The adapter captures the actual `Call.parameters.CallSid` after connect/ringing/
 
 ### Official VoiceML RTC softphone
 
-- `@voicetel.com/voiceml-rtc` **0.4.2** supplies the `Device`/`Call` API; `sip.js` **0.21.2** is only its exact peer dependency.
+- The connector tracks npm’s `latest` tag for `@voicetel.com/voiceml-rtc`. Run `npm run verify:latest` to fetch and test the current release. `sip.js` **0.21.2** is the current SDK’s exact peer dependency.
 - The SDK owns registration, reconnects, WSS signalling, WebRTC media/recovery, DTMF transport, and remote-audio playback. Express is not a signalling or media proxy.
 - Short-lived RTC JWTs are minted/refreshed by the authenticated backend; the adapter handles `tokenWillExpire` with `Device.updateToken()`.
 - Microphone capture is deferred to dial/answer through per-call `rtcConstraints`, not hidden-iframe initialization. Microphone selection is remembered and applied per call.
@@ -831,7 +831,7 @@ tests/                      Unit and local HTTP integration tests
 
 ## 📜 Third-party notices
 
-Salesforce’s connector SDK and the official `@voicetel.com/voiceml-rtc` 0.4.2 SDK are used unmodified under their upstream terms; `sip.js` 0.21.2 remains the RTC SDK’s exact peer dependency. Salesforce does not endorse VoiceML or VoiceTel. Upstream notices and license texts are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`licenses/`](licenses/), including `licenses/voiceml-rtc-sdk.txt` and `licenses/sip-js.txt`. No demo private keys, sample credentials, generated Salesforce bundles, or sample audio are included.
+Salesforce’s connector SDK and the official `@voicetel.com/voiceml-rtc` SDK are used unmodified under their upstream terms; `sip.js` is the RTC SDK’s peer dependency. Salesforce does not endorse VoiceML or VoiceTel. Upstream notices and license texts are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`licenses/`](licenses/), including `licenses/voiceml-rtc-sdk.txt` and `licenses/sip-js.txt`. No demo private keys, sample credentials, generated Salesforce bundles, or sample audio are included.
 
 Primary development and production infrastructure: [VoiceTel Communications](https://voicetel.com).
 
