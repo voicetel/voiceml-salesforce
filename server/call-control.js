@@ -17,25 +17,13 @@ function targetForm(target) {
 }
 
 // Application-level blind transfer, conference and participant control over
-// Twilio-compatible VoiceML REST/TwiML. Kept behind explicit deployment flags
-// until the provider prerequisites in docs/transfer-conference-design.md pass
-// against a live account.
+// Twilio-compatible VoiceML REST/TwiML. The provider prerequisites in
+// docs/transfer-conference-design.md still need live verification.
 export class CallControlService {
     constructor({ voicemlClient, config, logger = console } = {}) {
         this.voicemlClient = voicemlClient;
         this.config = config;
         this.logger = logger;
-        this.enabled = {
-            transfer: Boolean(config.voicemlTransferEnabled),
-            conference: Boolean(config.voicemlConferenceEnabled),
-            supervisor: Boolean(config.voicemlSupervisorEnabled),
-        };
-    }
-
-    require(feature) {
-        if (!this.enabled[feature]) {
-            throw new HttpError(503, `${feature} call control is disabled until live VoiceML validation`, { code: 'CALL_CONTROL_DISABLED' });
-        }
     }
 
     validateTarget(value, session = null) {
@@ -103,7 +91,6 @@ export class CallControlService {
     }
 
     async transfer(session, { agentCallSid, to, callerId }) {
-        this.require('transfer');
         const target = this.validateTarget(to, session);
         const caller = this.#callerId(callerId);
         const { agent, customer } = await this.#counterpart(session, agentCallSid);
@@ -128,7 +115,6 @@ export class CallControlService {
     }
 
     async conference(session, { agentCallSid, vendorCallKey }) {
-        this.require('conference');
         const name = this.conferenceName(vendorCallKey);
         const { agent, customer } = await this.#counterpart(session, agentCallSid);
         const twiml = this.#conferenceTwiml(name);
@@ -160,7 +146,6 @@ export class CallControlService {
     }
 
     async addParticipant(session, { conferenceId, to, from, muted = false }) {
-        this.require('conference');
         const target = this.validateTarget(to, session);
         const caller = this.#callerId(from);
         const conferenceSid = await this.#resolveConference(session, conferenceId);
@@ -174,7 +159,6 @@ export class CallControlService {
     }
 
     async updateParticipant(session, { conferenceId, callSid, hold, muted }) {
-        this.require('conference');
         const form = {};
         if (hold !== undefined) form.Hold = hold ? 'true' : 'false';
         if (muted !== undefined) form.Muted = muted ? 'true' : 'false';
@@ -187,15 +171,12 @@ export class CallControlService {
     }
 
     async removeParticipant(session, { conferenceId, callSid }) {
-        this.require('conference');
         const conferenceSid = await this.#resolveConference(session, conferenceId);
         await this.voicemlClient.removeParticipant(session, conferenceSid, callSid);
         return { conferenceSid, removed: true };
     }
 
     async supervise(session, { conferenceId, mode, supervisorIdentity, from }) {
-        this.require('supervisor');
-        this.require('conference');
         if (!['listen', 'barge'].includes(mode)) {
             throw new HttpError(400, 'mode must be listen or barge', { code: 'INVALID_PARAMETER' });
         }

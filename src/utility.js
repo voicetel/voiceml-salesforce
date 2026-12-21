@@ -92,17 +92,14 @@ function render() {
     elements.videoStatus.textContent = videoSupported
         ? 'Camera video can be added to an open call.'
         : state?.capabilities?.meeting?.video?.reason || 'Video is not supported by this browser or transport.';
-    const callControl = state?.capabilities?.callControl || {};
-    elements.transfer.disabled = !hasCall || !callControl.transfer;
-    elements.startConference.disabled = !hasCall || !callControl.conference;
-    elements.addParticipant.disabled = !hasCall || !callControl.conference || !activeConferenceId;
-    elements.holdParticipant.disabled = !hasCall || !callControl.conference || !activeConferenceId || !elements.conferenceParticipant.value.trim();
-    elements.removeParticipant.disabled = !hasCall || !callControl.conference || !activeConferenceId || !elements.conferenceParticipant.value.trim();
+    elements.transfer.disabled = !hasCall;
+    elements.startConference.disabled = !hasCall;
+    elements.addParticipant.disabled = !hasCall || !activeConferenceId;
+    elements.holdParticipant.disabled = !hasCall || !activeConferenceId || !elements.conferenceParticipant.value.trim();
+    elements.removeParticipant.disabled = !hasCall || !activeConferenceId || !elements.conferenceParticipant.value.trim();
     elements.callControlStatus.textContent = !hasCall
         ? 'Connect a call first.'
-        : !callControl.transfer && !callControl.conference
-            ? 'Transfer and conference are disabled until the provider prerequisites pass live validation.'
-            : `${callControl.transfer ? 'Transfer' : ''}${callControl.transfer && callControl.conference ? ' · ' : ''}${callControl.conference ? 'Conference' : ''} enabled${activeConferenceId ? ` · conference ${activeConferenceId}` : ''}.`;
+        : `Transfer and conference ready${activeConferenceId ? ` · conference ${activeConferenceId}` : ''}.`;
     elements.calls.replaceChildren();
     if (!state?.calls?.length) {
         elements.calls.textContent = 'No active calls.';

@@ -208,10 +208,7 @@ describe('connector access control', () => {
         });
         expect(configured.status).toBe(200);
         expect(configured.headers.get('cache-control')).toBe('no-store');
-        expect(await configured.json()).toEqual({
-            iceServers, mediaMaxBytes: 1048576,
-            callControl: { transfer: false, conference: false, supervisor: false },
-        });
+        expect(await configured.json()).toEqual({ iceServers, mediaMaxBytes: 1048576 });
     });
 
     it('offers Google and Cloudflare STUN servers by default when the deployment sets none', async () => {

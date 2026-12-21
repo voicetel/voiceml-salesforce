@@ -1,6 +1,6 @@
 # Design: transfer, conference and supervision
 
-**Status: implementation present behind opt-in flags; live provider confirmation still required.** `CallControlService`, the authenticated transfer/conference/participant/supervision routes, the `addParticipant`/`conference` connector wiring and the console utility controls implement the application-level design below. `VOICEML_TRANSFER_ENABLED`, `VOICEML_CONFERENCE_ENABLED` and `VOICEML_SUPERVISOR_ENABLED` default to `false`; keep them off until every blocking prerequisite below passes against VoiceML. The native `swap` control is already capability-gated separately. The SDK's default transport still reports `completeConsultTransfer`/`startThreeWay` unsupported; those paths use these application-level APIs only when enabled.
+**Status: implemented; live provider confirmation still required.** `CallControlService`, the authenticated transfer/conference/participant/supervision routes, the `addParticipant`/`conference` connector wiring and the console utility controls implement the application-level design below. Every blocking prerequisite below still needs to pass against VoiceML before reliance on these controls. The native `swap` control is capability-gated separately where the RTC transport does not support it. The SDK's default transport still reports `completeConsultTransfer`/`startThreeWay` unsupported; those paths use these application-level APIs.
 
 ## Principle: the call graph lives on the platform, not in the browser
 
@@ -60,7 +60,7 @@ Rules:
 | hold / resume in a conference | participant `hold` (with platform hold music) instead of `Call.hold()` | `HOLD_TOGGLE` |
 | `superviseCall` / `supervisorBargeIn` / `supervisorDisconnect` | `supervise` / unmute / remove | `SUPERVISOR_CALL_CONNECTED`, `SUPERVISOR_BARGED_IN`, `SUPERVISOR_HANGUP` |
 
-The adapter's single-call model (`activePhoneCalls().length === 0` before dial, busy 486 on a second invite) stays for the *agent's own leg*; conference participants are tracked as `PhoneCall`s of type `THIRD_PARTY` under the same record, with `isMultiParty` set. Capabilities (`hasBlindTransfer`, `hasMerge`, `hasSwap`, `hasSupervisorListenIn`, `hasSupervisorBargeIn`) and the per-call `addCallerEnabled`/`showAddBlindTransferButton`/`showMergeButton`/`showSwapButton` flags are enabled one feature at a time, only after its live test passes.
+The adapter's multi-call model tracks conference participants as `PhoneCall`s under the owning record, with `isMultiParty` set. Blind transfer and merge/conference capabilities are exposed; capability-gated transport controls remain gated by the RTC SDK. Live verification of the P1–P7 prerequisites below remains the release condition for relying on these controls in production.
 
 ## Interaction with existing features
 

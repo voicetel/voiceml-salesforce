@@ -97,11 +97,6 @@ describe('RTC SDK extended controls', () => {
 
     it('gates and wires blind transfer, conference and participant controls', async () => {
         const { sdk, softphone, api } = context;
-        api.config.mockResolvedValue({
-            iceServers: [],
-            callControl: { transfer: true, conference: true, supervisor: true },
-        });
-        await sdk.getRtcCapabilities();
         expect(sdk.getVoiceCapabilities()).toMatchObject({ hasBlindTransfer: true, hasMerge: true });
         await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
         await sdk.handleConnected({ sessionId: 'rtc-outbound-1', providerCallId: CALL_SID });

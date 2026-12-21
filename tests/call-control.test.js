@@ -25,19 +25,11 @@ function fakeClient() {
 }
 
 function controlConfig(overrides = {}) {
-    return appConfig({
-        voicemlTransferEnabled: true,
-        voicemlConferenceEnabled: true,
-        voicemlSupervisorEnabled: true,
-        ...overrides,
-    });
+    return appConfig(overrides);
 }
 
 describe('application-level transfer and conference', () => {
-    it('stays disabled by default and validates destinations', async () => {
-        const disabled = new CallControlService({ voicemlClient: fakeClient(), config: appConfig() });
-        await expect(disabled.transfer({ accountSid: 'AC11111111111111111111111111111111' }, { agentCallSid: AGENT_CALL, to: '+18025550100' }))
-            .rejects.toMatchObject({ status: 503, code: 'CALL_CONTROL_DISABLED' });
+    it('validates destinations and rejects unknown targets', async () => {
         const service = new CallControlService({ voicemlClient: fakeClient(), config: controlConfig() });
         expect(service.validateTarget('+18025550100', { accountSid: 'AC11111111111111111111111111111111' })).toEqual({ kind: 'number', number: '+18025550100' });
         expect(service.validateTarget('client:agent1', { accountSid: 'AC11111111111111111111111111111111' })).toEqual({ kind: 'client', identity: 'agent1' });
@@ -158,8 +150,6 @@ describe('call control HTTP routes', () => {
         expect(unregistered.status).toBe(404);
         const registered = await request(`/api/voiceml/calls/${AGENT_CALL}/register`, { method: 'POST', body: JSON.stringify({ vendorCallKey: 'scv-1' }) });
         expect(registered.status).toBe(200);
-        const config = await request('/api/config');
-        expect((await config.json()).callControl).toEqual({ transfer: true, conference: true, supervisor: true });
         const transfer = await request(`/api/voiceml/calls/${AGENT_CALL}/transfer`, { method: 'POST', body: JSON.stringify({ to: '+18025550100', vendorCallKey: 'scv-1' }) });
         expect(transfer.status).toBe(200);
         expect(await transfer.json()).toMatchObject({ transferred: true });

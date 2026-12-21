@@ -84,7 +84,6 @@ export function fakeApi() {
         logout: vi.fn(async () => ({ success: true })),
         config: vi.fn(async () => ({
             iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'turn:turn.cloudflare.com:3478?transport=udp', username: 'cf-user', credential: 'cf-pass' }],
-            callControl: { transfer: false, conference: false, supervisor: false },
         })),
         registerProviderCall: vi.fn(async () => ({ success: true })),
         transferCall: vi.fn(async () => ({ transferred: true })),

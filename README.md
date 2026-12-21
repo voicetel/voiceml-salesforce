@@ -4,7 +4,7 @@
 
 This repository connects Salesforce Omni-Channel and Service Cloud Messaging to VoiceML without Twilio Flex, TaskRouter, or Salesforce’s simulated telephony demo. Agents work in Salesforce’s standard softphone and messaging UIs, or the included standalone conversation UI. Browser voice signalling and WebRTC media are owned by the official [`@voicetel.com/voiceml-rtc`][rtc-sdk] `Device`/`Call` SDK and travel directly between the agent’s browser and VoiceML; Express does not proxy SIP signalling or WebRTC media. SMS/MMS uses VoiceML’s Twilio-compatible Messages API and signed event callbacks.
 
-![Version](https://img.shields.io/badge/version-0.5.0-blue)
+![Version](https://img.shields.io/badge/version-0.5.1-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A522.13-blue)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause-green)
 ![Tests](https://img.shields.io/badge/tests-run%20npm%20test-blue)
@@ -204,7 +204,7 @@ The adapter captures the actual `Call.parameters.CallSid` after connect/ringing/
 
 Read these before deploying:
 
-- The connector supports capability-gated multi-call controls: additional calls, call waiting, swap and consult/cancel when the installed SDK transport reports them; the Salesforce console utility exposes consult, audio diagnostics, video and RTC text utilities. Application-level blind transfer, conference participants and supervisor join are implemented behind the opt-in `VOICEML_TRANSFER_ENABLED`, `VOICEML_CONFERENCE_ENABLED` and `VOICEML_SUPERVISOR_ENABLED` flags, but remain off by default until the VoiceML REST/TwiML prerequisites in the [transfer and conference design](docs/transfer-conference-design.md) pass live validation. MOS reporting remains unsupported; explicit device handoff is not exposed because it needs a second registered Device for the same identity. See the [RTC SDK integration matrix](docs/rtc-sdk-integration.md). Connector-side queue administration and WhatsApp/RCS are out of scope.
+- The connector supports capability-gated multi-call controls: additional calls, call waiting, swap and consult/cancel when the installed SDK transport reports them; the Salesforce console utility exposes consult, audio diagnostics, video, RTC text and transfer/conference controls. Application-level blind transfer, conference participants and supervisor join are implemented through the VoiceML REST/TwiML integration in the [transfer and conference design](docs/transfer-conference-design.md); live provider verification remains on the checklist. MOS reporting remains unsupported; explicit device handoff is not exposed because it needs a second registered Device for the same identity. See the [RTC SDK integration matrix](docs/rtc-sdk-integration.md). Connector-side queue administration and WhatsApp/RCS are out of scope.
 - The connector requires a valid HMAC on recording, transcription and messaging callbacks. Signed Message StatusCallbacks still need a live delivery-receipt test with a real test number.
 - Hold music depends on the VoiceML platform configuration. Verify hold and resumed audio on the actual call route before rollout.
 - Recording controls and callback correlation depend on the actual VoiceML/TwiML call path and the real Call SID. Optional SIP-domain recording REST helpers are not browser signalling and do not prove direct-device recording or transcription behavior; validate those workflows live.
@@ -353,9 +353,6 @@ All settings are environment variables. `.env` is loaded only by `server/index.j
 | `CALLBACK_ROUTE_TTL_SECONDS` | `2592000` | How long an agent's stable VoiceML callback URL and sealed tenant credentials remain usable across logout, expiry or restart (30 days). The URL changes only when this route expires or the agent is removed. |
 | `OPERATOR_API_TOKEN` | unset | Bearer token for `GET /api/admin/jobs` and `POST /api/admin/jobs/:id/replay`. Leave unset to disable the operator API. Use a high-entropy secret from your secret manager. |
 | `RTC_MESSAGE_TIMEOUT_MS` | `15000` | How long a Salesforce reply waits for the signed-in browser Device to acknowledge an RTC text send before the forwarding job fails for replay. |
-| `VOICEML_TRANSFER_ENABLED` | `false` | Enables the capability-gated `addParticipant` blind transfer path and `POST /api/voiceml/calls/:callSid/transfer`. Keep off until VoiceML leg-lookup/redirect behavior passes live tests. |
-| `VOICEML_CONFERENCE_ENABLED` | `false` | Enables the capability-gated `conference`/participant API routes and console utility conference controls. Keep off until the conference prerequisites pass live tests. |
-| `VOICEML_SUPERVISOR_ENABLED` | `false` | Enables the participant-based listen/barge supervision route; requires conference enablement and live validation. |
 | `SESSION_MAX_ACTIVE` | `1000` | Live agent sessions allowed at once |
 | `SESSION_RATE_LIMIT_PER_MINUTE` | `30` | Sign-in attempts allowed per client address per minute |
 | `REQUEST_TIMEOUT_MS` | `12000` | VoiceML/SCRT upstream timeout |
@@ -683,12 +680,12 @@ X-CSRF-Token: <agent-csrf-token>
 | `POST /api/scv/voice-calls/{vendorCallKey}/messages` | Agent | Create a final transcript message |
 | `POST /api/scv/voice-calls/{vendorCallKey}/realtime-transcripts` | Agent | Forward interim transcription events |
 | `POST /api/voiceml/calls/{callSid}/register` | Agent | Bind a provider Call SID to a Voice Call this session owns, enabling call control and transfer authorization |
-| `POST /api/voiceml/calls/{callSid}/transfer` | Agent | Application-level blind transfer to an E.164 number or `client:<identity>` when `VOICEML_TRANSFER_ENABLED=true` |
-| `POST /api/voiceml/calls/{callSid}/conference` | Agent | Move customer/agent legs into a deterministic VoiceML conference when `VOICEML_CONFERENCE_ENABLED=true` |
+| `POST /api/voiceml/calls/{callSid}/transfer` | Agent | Application-level blind transfer to an E.164 number or `client:<identity>` |
+| `POST /api/voiceml/calls/{callSid}/conference` | Agent | Move customer/agent legs into a deterministic VoiceML conference |
 | `POST /api/voiceml/conferences/{conferenceId}/participants` | Agent | Add a participant (`To`, optional `From`, `muted`) when conference control is enabled |
 | `POST /api/voiceml/conferences/{conferenceId}/participants/{callSid}` | Agent | Hold/resume or mute/unmute a conference participant |
 | `DELETE /api/voiceml/conferences/{conferenceId}/participants/{callSid}` | Agent | Remove a conference participant |
-| `POST /api/voiceml/calls/{callSid}/supervise` | Agent | Join a conference participant in listen/barge mode when `VOICEML_SUPERVISOR_ENABLED=true` |
+| `POST /api/voiceml/calls/{callSid}/supervise` | Agent | Join a conference participant in listen/barge mode |
 | `POST /api/voiceml/calls/{callSid}/recordings` | Agent | Start recording where supported |
 | `GET /api/voiceml/calls/{callSid}/recordings` | Agent | List call recordings |
 | `POST /api/voiceml/calls/{callSid}/recordings/Twilio.CURRENT` | Agent | Pause (`Status=paused`) or resume (`Status=in-progress`) |

@@ -589,7 +589,6 @@ export function createApp({
         res.json({
             iceServers: await resolveIceServers(),
             mediaMaxBytes: config.mediaMaxBytes > 0 ? config.mediaMaxBytes : 1048576,
-            callControl: app.locals.callControl?.enabled || {},
         });
     }));
 

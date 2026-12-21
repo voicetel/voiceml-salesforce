@@ -79,9 +79,6 @@ export class VoiceMLSdk {
         this.orphanCleanupTimeoutMs = orphanCleanupTimeoutMs;
         this.calls = new Map();
         this.sessions = new Map();
-        this.callControl = {
-            transfer: false, conference: false, supervisor: false,
-        };
         this.callCenterConfig = {};
         this.agentStatus = Constants.AGENT_STATUS.OFFLINE;
         this.agentConfig = {
@@ -178,14 +175,7 @@ export class VoiceMLSdk {
             return;
         }
         try {
-            const { iceServers, callControl } = await this.api.config();
-            if (callControl && typeof callControl === 'object') {
-                this.callControl = {
-                    transfer: Boolean(callControl.transfer),
-                    conference: Boolean(callControl.conference),
-                    supervisor: Boolean(callControl.supervisor),
-                };
-            }
+            const { iceServers } = await this.api.config();
             if (Array.isArray(iceServers) && iceServers.length > 0) {
                 this.softphone.updateIceServers(iceServers);
             }
@@ -565,9 +555,9 @@ export class VoiceMLSdk {
         return new VoiceCapabilitiesResult({
             hasMute: true,
             hasRecord: true,
-            hasMerge: Boolean(this.callControl?.conference),
+            hasMerge: true,
             hasSwap: Boolean(controls.swap),
-            hasBlindTransfer: Boolean(this.callControl?.transfer),
+            hasBlindTransfer: true,
             hasSignedRecordingUrl: true,
             supportsMos: false,
             hasSupervisorListenIn: false,
@@ -1137,11 +1127,10 @@ export class VoiceMLSdk {
 
     async getRtcCapabilities() {
         await this.#refreshIceServers();
-        const capabilities = await (this.softphone.getRtcCapabilities?.() || {
+        return this.softphone.getRtcCapabilities?.() || {
             ...(this.softphone.capabilities || {}),
             meeting: this.softphone.meetingCapabilities || {},
-        });
-        return { ...capabilities, callControl: { ...this.callControl } };
+        };
     }
 
     async #setHeld(call, onHold) {
