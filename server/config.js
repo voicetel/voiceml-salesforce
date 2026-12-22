@@ -291,6 +291,8 @@ export function loadConfig(env = process.env) {
         mediaMaxBytes: positiveInteger(env.MEDIA_MAX_BYTES, 1048576, 'MEDIA_MAX_BYTES'),
         mediaLinkTtlSeconds: positiveInteger(env.MEDIA_LINK_TTL_SECONDS, 86400, 'MEDIA_LINK_TTL_SECONDS'),
         mediaRetentionSeconds: positiveInteger(env.MEDIA_RETENTION_SECONDS, 604800, 'MEDIA_RETENTION_SECONDS'),
+        // Message threads not handled for this long are deleted (90 days).
+        threadRetentionSeconds: positiveInteger(env.THREAD_RETENTION_SECONDS, 7776000, 'THREAD_RETENTION_SECONDS'),
         // Where sessions, grants, event logs, queued work and correlations are
         // kept across restarts. One connector process opens it at a time.
         stateDatabasePath: path.resolve(env.STATE_DATABASE_PATH || 'data/connector.sqlite'),

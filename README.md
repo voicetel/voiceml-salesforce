@@ -342,6 +342,7 @@ All settings are environment variables. `.env` is loaded only by `server/index.j
 | `MEDIA_MAX_BYTES` | `1048576` | Maximum bytes per uploaded attachment (1 MiB) |
 | `MEDIA_LINK_TTL_SECONDS` | `86400` | Carrier-facing media grant lifetime (24 hours) |
 | `MEDIA_RETENTION_SECONDS` | `604800` | Upload files older than this are deleted once their links have expired (7 days) |
+| `THREAD_RETENTION_SECONDS` | `7776000` | Messages not handled for this long are deleted from the agent's threads (90 days). An agent's threads also go when its callback route expires (`CALLBACK_ROUTE_TTL_SECONDS`) |
 | `MESSAGE_SYNC_MAX_PAGES` | `20` | Pages of message history one sync request may walk |
 | `STATE_DATABASE_PATH` | `data/connector.sqlite` | **Required for operation.** One SQLite file holding agent sessions, grants, each agent's event log, queued Salesforce work and correlations across restarts. Keep it on a persistent disk; one connector process opens it at a time. Created `0600` inside a `0700` directory |
 | `STATE_ENCRYPTION_KEY` | — | **Required.** Seals everything the state database holds, including each signed-in agent’s tenant REST API key, RTC signing secret and `accessKeySha256`. Independent random value of at least 32 characters (`openssl rand -base64 32`); the example value is refused at startup. With a different key the connector refuses to start until the state file is moved aside |

@@ -237,6 +237,7 @@ const MIGRATIONS = [`
         expires_at    INTEGER NOT NULL
     );
     CREATE INDEX recording_jobs_call ON recording_jobs (call_sid, agent_key);
+    CREATE INDEX recording_jobs_due ON recording_jobs (synced, next_at);
     -- event_key is a hash of the Salesforce replay/entry ID. job_id links the
     -- prepared reply to its durable forwarding job for revocation/replay.
     CREATE TABLE outbound_replies (
@@ -255,6 +256,7 @@ const MIGRATIONS = [`
     ALTER TABLE threads ADD COLUMN updated_at INTEGER;
     UPDATE threads SET updated_at = first_seen WHERE updated_at IS NULL;
     CREATE INDEX threads_updated ON threads (updated_at);
+    CREATE INDEX threads_recent ON threads (stream_key, position);
     ALTER TABLE pending_statuses ADD COLUMN updated_at INTEGER;
     UPDATE pending_statuses SET updated_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE updated_at IS NULL;
     CREATE INDEX pending_statuses_updated ON pending_statuses (updated_at);
@@ -459,6 +461,7 @@ export class StateDatabase {
 
     // Deletes what has expired. Reads already ignore expired rows, so nothing
     // depends on when this runs; it only keeps the file small.
+    // `threadRetentionMs` deletes messages not handled for that long.
     async sweep(now = this.#now(), { threadRetentionMs = null } = {}) {
         const counts = {};
         await this.transaction(async () => {

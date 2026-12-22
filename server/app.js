@@ -1273,7 +1273,11 @@ export function createApp({
     // no longer exist; grants, correlations and queued work past their time;
     // and upload files past retention. index.js runs this periodically.
     app.locals.maintenance = async () => {
-        const swept = await state.sweep();
+        const swept = await state.sweep(undefined, {
+            threadRetentionMs: (config.threadRetentionSeconds > 0 ? config.threadRetentionSeconds : 7776000) * 1000,
+        });
+        // Retries recordings whose Salesforce write is due, after a restart too.
+        await app.locals.recordingSync?.kick();
         const expired = await mediaService.sweepExpired({
             retentionSeconds: config.mediaRetentionSeconds > 0 ? config.mediaRetentionSeconds : 604800,
         });

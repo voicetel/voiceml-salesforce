@@ -202,7 +202,8 @@ Everything the connector must remember across a restart is kept in one SQLite fi
 | Each agent's event log, and how far the agent has been read | The session ends; the newest 1,000 events per agent |
 | Work owed to Salesforce, including replies waiting for an agent | Done, or one day |
 | MessageSid to Salesforce conversation, entry and work item, and what has been carried out | One day after it was last used |
-| Message threads, and receipts that arrived before their message | The session ends |
+| Message threads, and receipts that arrived before their message | `THREAD_RETENTION_SECONDS` after a message was last handled (90 days), or when the agent's callback route expires. A conversation list reads only the agent's 2,000 most recently handled messages |
+| Voice Call to VoiceML Call SID links, and recordings owed to a Voice Call (`call_links`) | Seven days. Holds IDs, the non-secret SCRT tenant and the recording SID, so it is not sealed |
 | Opt-out state per account | One day; VoiceML enforces it on every send regardless |
 | Upload records | `MEDIA_RETENTION_SECONDS`, as long as the files |
 | Each agent's Salesforce Voice Calls still marked active (`active_voice_calls`, by account + identity, across sessions) | Closed, or one day. Holds Voice Call IDs and the non-secret SCRT tenant, so it is not sealed |
@@ -211,7 +212,7 @@ Everything the connector must remember across a restart is kept in one SQLite fi
 - SQLite uses WAL with `synchronous=FULL` to protect committed writes across restarts. That durability does not guarantee that work was queued, delivered to Salesforce or deduplicated after an upstream request with an unknown outcome.
 - Expiry is a timestamp on each row. Reads ignore expired rows; the maintenance sweep (`MAINTENANCE_INTERVAL_MS`) deletes them, so nothing depends on when it runs.
 - One connector process opens the file at a time. The connector is a single-replica service: a second replica would need a networked database and a way to reach the replica holding an agent's stream. The SQL is written to move if a deployment ever needs that: text and integer columns, explicit keys, JSON kept in a text column.
-- Schema changes are applied once, in order, at startup. Schema 2 adds `active_voice_calls`. A connector older than the file's schema refuses to open it, so to roll back after upgrading, restore the state file from before the upgrade (agents sign in again).
+- Schema changes are applied once, in order, at startup. Schema 2 adds `active_voice_calls`, schema 4 `call_links`, and schema 5 thread retention. A connector older than the file's schema refuses to open it, so to roll back after upgrading, restore the state file from before the upgrade (agents sign in again).
 - `STATE_ENCRYPTION_KEY` cannot be changed in place. With a different key the connector refuses to start and says so. To change it, move the state file aside: every agent then signs in again, and what was stored is gone.
 - Node 22.13 or newer is required. Node 22 prints a one-time notice that `node:sqlite` is experimental.
 
