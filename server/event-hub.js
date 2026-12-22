@@ -28,10 +28,9 @@ function sequenceOf(lastEventId) {
     return /^\d{1,15}$/.test(text) ? Number(text) : null;
 }
 
-// Delivers VoiceML events to an agent over a server-sent event stream, and
-// keeps each agent's events in the state database. An event is written to the
-// log before it is delivered, so one that arrives while the agent is
-// disconnected, or while the connector restarts, is delivered on reconnection.
+// Delivers VoiceML events to an agent over server-sent event streams and keeps
+// each agent's events in the state database. Every browser session has its own
+// durable cursor, so one tab cannot advance another tab's replay position.
 export class EventHub {
     constructor({ state, heartbeatMs = 25000, maxEvents = 1000, now = () => Date.now() } = {}) {
         if (!state) {
@@ -41,14 +40,10 @@ export class EventHub {
         this.heartbeatMs = heartbeatMs;
         this.maxEvents = maxEvents;
         this.now = now;
-        // Live streams by the hash of their token: the response, its heartbeat,
-        // and how far along the log the agent has been read.
+        // Live streams by the hash of their event-stream token.
         this.streams = new Map();
     }
 
-    // `isValid` is checked on every heartbeat; the stream ends once it is not.
-    // A browser reconnecting after a dropped connection sends the number of
-    // the last event it received, and gets exactly what came after it.
     async register(session, res, isValid = async () => true, { lastEventId = null } = {}) {
         const liveKey = liveKeyOf(session);
         const streamKey = streamKeyOf(session);
@@ -61,23 +56,39 @@ export class EventHub {
         });
         res.flushHeaders();
         res.write(': connected\n\n');
-        const stream = { res, heartbeat: null, sent: 0, persisted: 0, streamKey };
-        // Registered before anything is awaited, so an event that arrives now is
-        // written to the stream rather than left for the backlog below.
+        const stream = { res, heartbeat: null, sent: 0, persisted: 0, streamKey, liveKey, ready: false, pending: [] };
+        // Buffer live events until the session cursor and backlog are known.
         this.streams.set(liveKey, stream);
         res.on('close', () => this.#close(liveKey));
         try {
-            const progress = await this.state.get('SELECT delivered_seq FROM event_streams WHERE stream_key = ?', streamKey);
-            stream.persisted = progress?.delivered_seq ?? 0;
-            // A fresh connection gets what was never delivered; a reconnect
-            // gets what came after the last event it received.
-            const cursor = sequenceOf(lastEventId) ?? stream.persisted;
+            const own = await this.state.get('SELECT delivered_seq FROM sessions WHERE stream_key = ?', liveKey);
+            const route = await this.state.get('SELECT last_seq, delivered_seq FROM event_streams WHERE stream_key = ?', streamKey);
+            // A legacy session has no cursor row yet. Start at zero rather than
+            // skipping events another tab may already have advanced past.
+            const persisted = own ? (own.delivered_seq ?? 0) : (route?.delivered_seq ?? 0);
+            stream.persisted = route ? Math.min(persisted, route.last_seq) : persisted;
+            const requested = sequenceOf(lastEventId);
+            const lastSeq = route?.last_seq ?? stream.persisted;
+            const cursor = requested !== null && requested <= lastSeq ? requested : stream.persisted;
+            if (own && own.delivered_seq === null) {
+                await this.state.run('UPDATE sessions SET delivered_seq = ? WHERE stream_key = ? AND delivered_seq IS NULL', stream.persisted, liveKey);
+            }
             const backlog = await this.state.all('SELECT seq, value FROM events WHERE stream_key = ? AND seq > ? ORDER BY seq', streamKey, cursor);
+            if (this.streams.get(liveKey) !== stream) {
+                return;
+            }
+            stream.sent = cursor;
+            stream.ready = true;
             for (const row of backlog) {
                 this.#send(liveKey, row.seq, this.state.open(row.value));
             }
+            for (const pending of stream.pending.splice(0)) {
+                this.#send(liveKey, pending.seq, pending.event);
+            }
         } catch (error) {
-            await this.#close(liveKey);
+            if (this.streams.get(liveKey) === stream) {
+                await this.#close(liveKey);
+            }
             throw error;
         }
         if (this.streams.get(liveKey) !== stream) {
@@ -95,8 +106,7 @@ export class EventHub {
         stream.heartbeat.unref?.();
     }
 
-    // Whether a browser holds the stream with this key open right now. An open
-    // stream means the tab that owns the session is still alive.
+    // Whether a browser holds the stream with this key open right now.
     hasLiveStream(streamKey) {
         return Boolean(streamKey) && this.streams.has(streamKey);
     }
@@ -105,22 +115,25 @@ export class EventHub {
         return this.streams.has(liveKeyOf(session));
     }
 
-    // Ends the agent's stream and records how far along the log it was read.
     closeStream(eventStreamToken) {
         return this.#close(liveKeyOf(eventStreamToken));
     }
 
-    closeAgent(session) {
-        return this.#close(liveKeyOf(session));
+    // Closes every tab reading the agent's durable route.
+    async closeAgent(session) {
+        const streamKey = streamKeyOf(session);
+        await Promise.all([...this.streams.entries()]
+            .filter(([, stream]) => stream.streamKey === streamKey)
+            .map(([liveKey]) => this.#close(liveKey)));
     }
 
-    // Resolves once every stream has recorded how far its agent had been read.
     async closeAll() {
-        await Promise.all([...this.streams.keys()].map((streamKey) => this.#close(streamKey)));
+        await Promise.all([...this.streams.keys()].map((liveKey) => this.#close(liveKey)));
     }
 
+    // Closes only the session that is logging out.
     closeSession(session) {
-        return this.closeAgent(session);
+        return this.#close(liveKeyOf(session));
     }
 
     // Keeps an event in the agent's log and returns its number, or null when
@@ -141,10 +154,11 @@ export class EventHub {
             if (kept.length === 0) {
                 return null;
             }
-            // An event already written to the stream is never sent again from the log.
-            const live = this.streams.get(liveKeyOf(session));
-            if (live && live.sent > live.persisted) {
-                await this.#flush(liveKeyOf(session), live);
+            // Persist progress for every tab that already received earlier events.
+            for (const live of this.#streamsOf(streamKey)) {
+                if (live.sent > live.persisted) {
+                    await this.#flush(live.liveKey, live);
+                }
             }
             // Bounded: only the newest events are kept for each agent.
             const beyond = await this.state.get('SELECT seq FROM events WHERE stream_key = ? ORDER BY seq DESC LIMIT 1 OFFSET ?', streamKey, this.maxEvents);
@@ -155,15 +169,25 @@ export class EventHub {
         });
     }
 
-    // Writes an event to the agent's stream if it is connected. `seq` is the
-    // event's number in the log, or null for one that is not kept there.
+    // Writes an event to every connected stream that reads the agent's log.
     deliver(session, event, seq = null) {
-        this.#send(liveKeyOf(session), seq, event);
+        const streamKey = streamKeyOf(session);
+        for (const [liveKey, stream] of this.streams) {
+            if (stream.streamKey === streamKey) {
+                this.#send(liveKey, seq, event);
+            }
+        }
     }
 
-    // Keeps the event in the agent's log, delivers it, and reports whether it
-    // was new. An event that is not retained (an interim transcript, of no use
-    // once the moment has passed) is only delivered while the agent is connected.
+    // Writes a command to this session's own stream only.
+    deliverToSession(session, event) {
+        this.#send(liveKeyOf(session), null, event);
+    }
+
+    #streamsOf(streamKey) {
+        return [...this.streams.values()].filter((stream) => stream.streamKey === streamKey);
+    }
+
     async publish(session, event, { retain = true } = {}) {
         if (!retain) {
             this.deliver(session, event);
@@ -177,19 +201,27 @@ export class EventHub {
         return true;
     }
 
-    // Events kept for the agent but not yet written to its stream.
+    // Events kept for this session but not yet written to its stream.
     async pendingCount(session) {
+        const liveKey = liveKeyOf(session);
         const streamKey = streamKeyOf(session);
-        const progress = await this.state.get('SELECT delivered_seq FROM event_streams WHERE stream_key = ?', streamKey);
-        // What a live stream has been read up to is only recorded when it closes.
-        const cursor = Math.max(progress?.delivered_seq ?? 0, this.streams.get(liveKeyOf(session))?.sent ?? 0);
+        const own = await this.state.get('SELECT delivered_seq FROM sessions WHERE stream_key = ?', liveKey);
+        const route = await this.state.get('SELECT last_seq, delivered_seq FROM event_streams WHERE stream_key = ?', streamKey);
+        const persisted = own ? (own.delivered_seq ?? 0) : (route?.delivered_seq ?? 0);
+        const bounded = route ? Math.min(persisted, route.last_seq) : persisted;
+        const live = this.streams.get(liveKey);
+        const cursor = Math.max(bounded, live?.sent ?? 0);
         const row = await this.state.get('SELECT COUNT(*) AS count FROM events WHERE stream_key = ? AND seq > ?', streamKey, cursor);
         return row?.count ?? 0;
     }
 
-    #send(streamKey, seq, event) {
-        const stream = this.streams.get(streamKey);
+    #send(liveKey, seq, event) {
+        const stream = this.streams.get(liveKey);
         if (!stream || stream.res.writableEnded || stream.res.destroyed) {
+            return;
+        }
+        if (!stream.ready) {
+            stream.pending.push({ seq, event });
             return;
         }
         // An event already written to this connection is not written again.
@@ -204,25 +236,26 @@ export class EventHub {
         }
     }
 
-    async #close(streamKey) {
-        const stream = this.streams.get(streamKey);
+    async #close(liveKey) {
+        const stream = this.streams.get(liveKey);
         if (!stream) {
             return;
         }
         clearInterval(stream.heartbeat);
-        this.streams.delete(streamKey);
+        this.streams.delete(liveKey);
         if (!stream.res.writableEnded) {
             stream.res.end();
         }
-        await this.#flush(stream.streamKey, stream);
+        await this.#flush(liveKey, stream);
     }
 
-    async #flush(streamKey, stream) {
-        if (stream.sent <= stream.persisted) {
+    async #flush(liveKey, stream) {
+        if (!stream.ready || stream.sent <= stream.persisted) {
             return;
         }
         try {
-            await this.state.run('UPDATE event_streams SET delivered_seq = ? WHERE stream_key = ? AND delivered_seq < ?', stream.sent, streamKey, stream.sent);
+            await this.state.run('UPDATE sessions SET delivered_seq = ? WHERE stream_key = ? AND (delivered_seq IS NULL OR delivered_seq < ?)', stream.sent, liveKey, stream.sent);
+            await this.state.run('UPDATE event_streams SET delivered_seq = ? WHERE stream_key = ? AND delivered_seq < ?', stream.sent, stream.streamKey, stream.sent);
             stream.persisted = stream.sent;
         } catch {
             // The database is closing; the agent is sent these events again at worst.
