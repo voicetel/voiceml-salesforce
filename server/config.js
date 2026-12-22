@@ -5,7 +5,17 @@ import { DEFAULT_ICE_SERVERS } from '../src/ice-servers.js';
 import { encryptionKeySetting } from './state-key.js';
 
 const MIN_SECRET_LENGTH = 32;
+const MIN_OPERATOR_TOKEN_DISTINCT_CHARACTERS = 8;
 const PLACEHOLDER_SECRETS = new Set(['replace-with-a-long-random-value']);
+const OPERATOR_TOKEN_PLACEHOLDERS = new Set([
+    ...PLACEHOLDER_SECRETS,
+    'change-me',
+    'change-me-now',
+    'operator-api-token',
+    'operator-token',
+    'your-operator-api-token',
+    'your-operator-token',
+]);
 
 function integer(value, fallback) {
     const parsed = Number.parseInt(value || '', 10);
@@ -34,6 +44,22 @@ function signedLinkSecret(value) {
         throw new Error(`RECORDING_LINK_SECRET must be an independent random value of at least ${MIN_SECRET_LENGTH} characters`);
     }
     return secret;
+}
+
+function operatorTokenSetting(value) {
+    const token = (value || '').trim();
+    if (!token) {
+        return null;
+    }
+    // Bearer tokens grant operator access. Reject examples and repeated-character
+    // placeholders as well as short values; length alone is not a useful floor
+    // against an accidentally committed, predictable token.
+    if (token.length < MIN_SECRET_LENGTH
+        || OPERATOR_TOKEN_PLACEHOLDERS.has(token.toLowerCase())
+        || new Set(token).size < MIN_OPERATOR_TOKEN_DISTINCT_CHARACTERS) {
+        throw new Error(`OPERATOR_API_TOKEN must be an independent random value of at least ${MIN_SECRET_LENGTH} characters with sufficient character diversity`);
+    }
+    return token;
 }
 
 function iceServers(value) {
@@ -185,6 +211,14 @@ function agentSip(identity, agent) {
     return result;
 }
 
+function readAgentsFile(file) {
+    try {
+        return readFileSync(file, 'utf8');
+    } catch (error) {
+        throw new Error(`VOICEML_AGENTS_FILE could not be read: ${error.code || error.message}`);
+    }
+}
+
 // VOICEML_AGENTS holds the JSON itself; VOICEML_AGENTS_FILE names a file that
 // does (as written by `npm run agents`). Setting both is ambiguous and refused.
 function agentsSetting(env) {
@@ -194,13 +228,10 @@ function agentsSetting(env) {
         throw new Error('Set VOICEML_AGENTS or VOICEML_AGENTS_FILE, not both');
     }
     if (!file) {
-        return inline;
+        return { value: inline, file: null };
     }
-    try {
-        return readFileSync(path.resolve(file), 'utf8');
-    } catch (error) {
-        throw new Error(`VOICEML_AGENTS_FILE could not be read: ${error.code || error.message}`);
-    }
+    const filePath = path.resolve(file);
+    return { value: readAgentsFile(filePath), file: filePath };
 }
 
 // Agent RTC credentials live only in server configuration. The access-key hash
@@ -230,7 +261,8 @@ export function parseAgents(value) {
             && typeof agent.signingKeySid === 'string' && /^SK[0-9a-f]{32}$/i.test(agent.signingKeySid)
             && typeof agent.signingKeySecret === 'string' && agent.signingKeySecret.length > 0 && agent.signingKeySecret.length <= 512
             && typeof agent.outgoingApplicationSid === 'string' && /^AP[0-9a-f]{32}$/i.test(agent.outgoingApplicationSid)
-            && typeof agent.accessKeySha256 === 'string' && /^[0-9a-f]{64}$/i.test(agent.accessKeySha256);
+            && typeof agent.accessKeySha256 === 'string' && /^[0-9a-f]{64}$/i.test(agent.accessKeySha256)
+            && (agent.apiKey === undefined || (typeof agent.apiKey === 'string' && agent.apiKey.length > 0 && agent.apiKey.length <= 512));
         if (!valid) {
             throw new Error(`VOICEML_AGENTS entry ${identity} must contain accountSid, signingKeySid, signingKeySecret, outgoingApplicationSid and a SHA-256 accessKeySha256`);
         }
@@ -248,6 +280,7 @@ export function parseAgents(value) {
             signingKeySecret: agent.signingKeySecret,
             outgoingApplicationSid: agent.outgoingApplicationSid,
             accessKeySha256: accessKeyHash,
+            ...(agent.apiKey ? { apiKey: agent.apiKey } : {}),
             ...agentSip(identity, agent),
         });
         owners.set(canonicalSid, identity);
@@ -256,10 +289,31 @@ export function parseAgents(value) {
     return result;
 }
 
+// Reload only a file-backed configuration. Parse and validate the complete new
+// snapshot before touching the live map, so a malformed or partial file cannot
+// leave a mixture of old and new agent bindings behind.
+export function reloadAgents(config) {
+    const file = config?.voicemlAgentsFile;
+    if (!file) {
+        throw new Error('Agent file reload requires VOICEML_AGENTS_FILE');
+    }
+    const next = parseAgents(readAgentsFile(file));
+    if (config.voicemlAgents && typeof config.voicemlAgents.clear === 'function' && typeof config.voicemlAgents.set === 'function') {
+        config.voicemlAgents.clear();
+        for (const [identity, agent] of next) {
+            config.voicemlAgents.set(identity, agent);
+        }
+        return config.voicemlAgents;
+    }
+    config.voicemlAgents = next;
+    return next;
+}
+
 export { DEFAULT_ICE_SERVERS };
 
 export function loadConfig(env = process.env) {
-    return {
+    const agentSource = agentsSetting(env);
+    const config = {
         host: env.HOST || '127.0.0.1',
         port: integer(env.PORT, 3030),
         publicBaseUrl: (env.PUBLIC_BASE_URL || `http://127.0.0.1:${integer(env.PORT, 3030)}`).replace(/\/$/, ''),
@@ -284,13 +338,16 @@ export function loadConfig(env = process.env) {
             : ['https://voiceml.voicetel.com'],
         // Empty allows any VoiceML account that can sign in to the allowed hosts.
         voicemlAllowedAccountSids: list(env.VOICEML_ALLOWED_ACCOUNT_SIDS),
-        voicemlAgents: parseAgents(agentsSetting(env)),
+        voicemlAgents: parseAgents(agentSource.value),
+        voicemlAgentsFile: agentSource.file,
         recordingLinkSecret: signedLinkSecret(env.RECORDING_LINK_SECRET),
         recordingLinkTtlSeconds: positiveInteger(env.RECORDING_LINK_TTL_SECONDS, 300, 'RECORDING_LINK_TTL_SECONDS'),
         mediaStorageDir: path.resolve(env.MEDIA_STORAGE_DIR || 'data/media'),
         mediaMaxBytes: positiveInteger(env.MEDIA_MAX_BYTES, 1048576, 'MEDIA_MAX_BYTES'),
         mediaLinkTtlSeconds: positiveInteger(env.MEDIA_LINK_TTL_SECONDS, 86400, 'MEDIA_LINK_TTL_SECONDS'),
         mediaRetentionSeconds: positiveInteger(env.MEDIA_RETENTION_SECONDS, 604800, 'MEDIA_RETENTION_SECONDS'),
+        // Message threads not handled for this long are deleted (90 days).
+        threadRetentionSeconds: positiveInteger(env.THREAD_RETENTION_SECONDS, 7776000, 'THREAD_RETENTION_SECONDS'),
         // Where sessions, grants, event logs, queued work and correlations are
         // kept across restarts. One connector process opens it at a time.
         stateDatabasePath: path.resolve(env.STATE_DATABASE_PATH || 'data/connector.sqlite'),
@@ -299,7 +356,7 @@ export function loadConfig(env = process.env) {
         sessionTtlSeconds: positiveInteger(env.SESSION_TTL_SECONDS, 28800, 'SESSION_TTL_SECONDS'),
         callbackRouteTtlSeconds: positiveInteger(env.CALLBACK_ROUTE_TTL_SECONDS, 30 * 86400, 'CALLBACK_ROUTE_TTL_SECONDS'),
         sessionMaxActive: positiveInteger(env.SESSION_MAX_ACTIVE, 1000, 'SESSION_MAX_ACTIVE'),
-        operatorApiToken: env.OPERATOR_API_TOKEN || null,
+        operatorApiToken: operatorTokenSetting(env.OPERATOR_API_TOKEN),
         sessionRateLimitPerMinute: positiveInteger(env.SESSION_RATE_LIMIT_PER_MINUTE, 30, 'SESSION_RATE_LIMIT_PER_MINUTE'),
         voicemlTokenTtlSeconds: rtcTokenTtl(env.VOICEML_TOKEN_TTL_SECONDS),
         requestTimeoutMs: positiveInteger(env.REQUEST_TIMEOUT_MS, 12000, 'REQUEST_TIMEOUT_MS'),
@@ -333,4 +390,11 @@ export function loadConfig(env = process.env) {
             allowedAccountSid: env.SFDC_VOICEML_ACCOUNT_SID || null,
         },
     };
+    // Keep the reload hook out of enumerable configuration snapshots while
+    // making it available to the process that owns the loaded configuration.
+    Object.defineProperty(config, 'reloadAgents', {
+        value: () => reloadAgents(config),
+        enumerable: false,
+    });
+    return config;
 }

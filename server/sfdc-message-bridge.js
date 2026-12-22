@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { agentKeyFrom } from './agent-key.js';
 import { JobStore } from './job-store.js';
 import { SfdcConversationStore } from './sfdc-conversation-store.js';
 import { HttpError, readBytes } from './http.js';
@@ -48,6 +49,16 @@ function isAgentMessage(event) {
 // Maps VoiceML messages to Salesforce interactions and Salesforce replies back
 // to VoiceML. The work is kept in the state database: a job survives a
 // connector restart, and a duplicate delivery joins the job already recorded.
+// The agent an inbound message belongs to; a session from before durable
+// callback routes falls back to its own key.
+function durableAgentKey(session) {
+    return session?.agentKey || (session?.accountSid && session?.identity ? agentKeyFrom(session.accountSid, session.identity) : null);
+}
+
+function inboundOrderKey(session) {
+    return durableAgentKey(session) || session.key || key(session.sessionToken);
+}
+
 export class SfdcMessageBridge {
     // Ordering keys with a job running.
     #active = new Set();
@@ -77,6 +88,7 @@ export class SfdcMessageBridge {
         userId,
         capacityWeight = 1,
         allowedAccountSid = null,
+        sessionValidator = null,
         maxAttachmentBytes = 5 * 1024 * 1024,
         maxAttempts = 6,
         maxQueue = 500,
@@ -105,6 +117,7 @@ export class SfdcMessageBridge {
         this.userId = userId;
         this.capacityWeight = capacityWeight;
         this.allowedAccountSid = allowedAccountSid;
+        this.sessionValidator = sessionValidator;
         this.maxAttachmentBytes = maxAttachmentBytes;
         this.maxAttempts = maxAttempts;
         this.retryBaseDelayMs = retryBaseDelayMs;
@@ -120,6 +133,14 @@ export class SfdcMessageBridge {
     // and replies that were waiting for an agent.
     async start() {
         await this.jobs.recover();
+        // A restart must not leave replies parked merely because the process
+        // lost its in-memory "have I checked?" flag. Release them only when a
+        // live, unambiguous sender exists; otherwise they remain durable.
+        const selected = await this.#selectSession();
+        if (selected) {
+            await this.jobs.releaseParked();
+            this.#parked = false;
+        }
         this.#schedule(await this.jobs.nextRunAt());
         this.kick();
     }
@@ -144,7 +165,9 @@ export class SfdcMessageBridge {
     // caller can commit it together with the event it belongs to.
     async record(session, event) {
         if (event.type === 'message') {
-            return this.#record({ id: `inbound:${event.sid}`, kind: 'inbound', orderKey: session.key || key(session.sessionToken), value: event });
+            // Keyed to the agent, not to the browser session that happened to be
+            // live: the message still reaches Salesforce after that session ends.
+            return this.#record({ id: `inbound:${event.sid}`, kind: 'inbound', orderKey: inboundOrderKey(session), value: event });
         }
         if (event.type === 'message-status') {
             return this.#record({ id: `ack:${event.sid}`, kind: 'ack', value: event });
@@ -184,14 +207,20 @@ export class SfdcMessageBridge {
             settle();
             return false;
         }
-        const eventKey = event.replayId || event.identifier;
+        const eventKey = String(event.replayId || event.identifier || key(JSON.stringify(event)));
         if (await this.store.seen(eventKey)) {
             settle();
             return false;
         }
         // With several VoiceML accounts signed in, nothing is sent until one is named.
         const selected = await this.#selectSession();
-        const recorded = await this.#record({ id: `sfdc:${eventKey}`, kind: 'sfdc', orderKey: REPLY_ORDER, state: selected ? 'queued' : 'parked', value: event });
+        const recorded = await this.state.transaction(async () => {
+            const result = await this.#record({ id: `sfdc:${eventKey}`, kind: 'sfdc', orderKey: REPLY_ORDER, state: selected ? 'queued' : 'parked', value: event });
+            if (selected?.session) {
+                await this.#saveOutbound(eventKey, `sfdc:${eventKey}`, durableAgentKey(selected.session), { event });
+            }
+            return result;
+        });
         settle();
         if (!selected) {
             this.#parked = true;
@@ -219,10 +248,14 @@ export class SfdcMessageBridge {
         return released;
     }
 
-    // Called on logout. The session's own queued work is dropped; a Salesforce
-    // reply is kept, because it chooses its sender when it runs.
-    async forget(sessionToken) {
-        await this.jobs.drop(key(sessionToken));
+    // Called on logout. Nothing queued is dropped: a customer's message still
+    // goes to Salesforce, and a Salesforce reply chooses its sender when it
+    // runs. Work recorded before inbound jobs were keyed to the agent is moved
+    // to the agent, so it does not depend on the session that is ending.
+    async forget(sessionToken, session = null) {
+        if (session?.agentKey) {
+            await this.jobs.rekey(key(sessionToken), session.agentKey);
+        }
     }
 
     // Resolves with the number of jobs still in flight once the queued work has
@@ -296,7 +329,13 @@ export class SfdcMessageBridge {
 
     // Live sessions this bridge may send from.
     async sessionCount() {
-        return (await this.sessionStore.liveSessions()).filter((session) => this.#allowed(session)).length;
+        let count = 0;
+        for (const session of await this.sessionStore.liveSessions()) {
+            if (await this.#sessionAllowed(session)) {
+                count += 1;
+            }
+        }
+        return count;
     }
 
     // Idempotent: every interaction is marked seen only once it has succeeded,
@@ -307,7 +346,7 @@ export class SfdcMessageBridge {
         const results = [];
         const textKey = `${event.sid}:text`;
         if (!(await this.store.seen(textKey)) && (event.body?.trim() || (event.media || []).length === 0)) {
-            const entryId = randomUUID();
+            const entryId = key(`${event.sid}:text`);
             const result = await this.client.sendText({
                 channelAddressIdentifier,
                 endUserClientIdentifier,
@@ -353,7 +392,7 @@ export class SfdcMessageBridge {
             if (!response.ok) {
                 throw new HttpError(502, `VoiceML media download failed (${response.status})`, { code: 'MEDIA_DOWNLOAD_FAILED' });
             }
-            const entryId = randomUUID();
+            const entryId = key(`${event.sid}:media:${media.sid || index}`);
             const buffer = await readBytes(response, this.maxAttachmentBytes);
             const result = await this.client.sendAttachment({
                 channelAddressIdentifier,
@@ -405,6 +444,7 @@ export class SfdcMessageBridge {
                 conversationIdentifier: correlation.conversationIdentifier,
                 endUserClientIdentifier: correlation.endUserClientIdentifier,
                 entryId: correlation.entryId,
+                acknowledgementId: key(`ack:${event.sid}:${event.status}`),
             });
             await this.store.markSeen(marker);
             return result;
@@ -419,7 +459,7 @@ export class SfdcMessageBridge {
         if (!isAgentMessage(event)) {
             return null;
         }
-        const eventKey = event.replayId || event.identifier;
+        const eventKey = String(event.replayId || event.identifier || key(JSON.stringify(event)));
         if (await this.store.seen(eventKey)) {
             return null;
         }
@@ -428,7 +468,16 @@ export class SfdcMessageBridge {
             await this.#record({ id: `sfdc:${eventKey}`, kind: 'sfdc', orderKey: REPLY_ORDER, state: 'parked', value: event });
             return null;
         }
-        return this.#sendSfdcEvent(event);
+        try {
+            return await this.#sendSfdcEvent(event);
+        } catch (error) {
+            // The direct compatibility entry point also leaves durable work
+            // behind after a failed attempt. The normal Pub/Sub path records
+            // before sending; this covers callers that use the older method.
+            await this.#record({ id: `sfdc:${eventKey}`, kind: 'sfdc', orderKey: REPLY_ORDER, state: 'queued', value: event });
+            this.kick();
+            throw error;
+        }
     }
 
     // Sends an agent's reply through VoiceML. Every attachment is downloaded and
@@ -439,7 +488,7 @@ export class SfdcMessageBridge {
         if (!isAgentMessage(event)) {
             return null;
         }
-        const eventKey = event.replayId || event.identifier;
+        const eventKey = String(event.replayId || event.identifier || key(JSON.stringify(event)));
         if (await this.store.seen(eventKey)) {
             return null;
         }
@@ -450,38 +499,63 @@ export class SfdcMessageBridge {
             return PARKED;
         }
         const { session } = selected;
+        const outbound = await this.#outbound(eventKey);
+        // A replay id identifies one Salesforce interaction. If a previous
+        // attempt saved its event, never let a changed payload send another.
+        event = outbound?.event || event;
         // The conversation store is keyed by the durable agent stream, not the
         // ephemeral session token.
-        const streamToken = session.eventStreamKey || session.eventStreamToken;
-        const from = event.channelAddressIdentifier || this.channelAddressIdentifier;
+        const streamToken = outbound?.streamKey || session.eventStreamKey || session.eventStreamToken;
+        const from = outbound?.from || event.channelAddressIdentifier || this.channelAddressIdentifier;
         const prior = event.conversationIdentifier ? await this.store.byConversationId(event.conversationIdentifier) : null;
         if (prior?.transport === 'rtc') {
             return this.#sendRtcSfdcEvent(event, prior, session, streamToken, from, eventKey);
         }
         await this.conversationStore?.assertCanSend(streamToken, from, event.recipient);
-        const media = [];
-        for (const attachment of event.attachments || []) {
-            const response = await this.client.fetchAttachment(attachment.url);
-            if (!response.ok) {
-                throw new HttpError(502, `Salesforce attachment download failed (${response.status})`, { code: 'SFDC_ATTACHMENT_DOWNLOAD_FAILED' });
+        let created;
+        let media;
+        if (outbound?.created) {
+            // VoiceML accepted the message but a later database step failed.
+            // Finish the local bookkeeping without sending it a second time.
+            created = outbound.created;
+            media = outbound.media || [];
+        } else {
+            media = [];
+            for (const attachment of event.attachments || []) {
+                const response = await this.client.fetchAttachment(attachment.url);
+                if (!response.ok) {
+                    throw new HttpError(502, `Salesforce attachment download failed (${response.status})`, { code: 'SFDC_ATTACHMENT_DOWNLOAD_FAILED' });
+                }
+                const buffer = await readBytes(response, this.maxAttachmentBytes);
+                const uploaded = await this.mediaService.upload(session.sessionToken, session, {
+                    buffer,
+                    mimetype: attachment.mimeType || sniffContentType(buffer) || 'application/octet-stream',
+                    originalname: attachment.name || 'attachment',
+                }, this.sessionStore);
+                media.push(uploaded);
             }
-            const buffer = await readBytes(response, this.maxAttachmentBytes);
-            const uploaded = await this.mediaService.upload(session.sessionToken, session, {
-                buffer,
-                mimetype: attachment.mimeType || sniffContentType(buffer) || 'application/octet-stream',
-                originalname: attachment.name || 'attachment',
-            }, this.sessionStore);
-            media.push(uploaded);
+            created = await this.voicemlClient.createMessage(session, {
+                From: from,
+                To: event.recipient,
+                Body: event.text || '',
+                MediaUrl: media.map((item) => item.source_url),
+                StatusCallback: `${this.publicBaseUrl}/api/public/voiceml/events/${session.webhookId}`,
+                // VoiceML uses this stable key to coalesce retries after an
+                // unknown upstream outcome. It is not a form field.
+                IdempotencyKey: `sfdc:${eventKey}`,
+            });
+            // Save the accepted resource immediately, before correlation or
+            // thread writes. A crash here is recoverable without a duplicate.
+            await this.#saveOutbound(eventKey, `sfdc:${eventKey}`, durableAgentKey(session) || session.key, {
+                event,
+                created,
+                media,
+                streamKey: streamToken,
+                from,
+            });
         }
-        const created = await this.voicemlClient.createMessage(session, {
-            From: from,
-            To: event.recipient,
-            Body: event.text || '',
-            MediaUrl: media.map((item) => item.source_url),
-            StatusCallback: `${this.publicBaseUrl}/api/public/voiceml/events/${session.webhookId}`,
-        });
         await this.store.correlate(created.sid, {
-            entryId: event.identifier,
+            entryId: event.identifier || eventKey,
             conversationIdentifier: event.conversationIdentifier,
             workItemId: event.workItemId,
             channelAddressIdentifier: from,
@@ -504,16 +578,36 @@ export class SfdcMessageBridge {
         if (!this.rtcMessageRouter || !this.conversationStore) {
             throw new HttpError(503, 'RTC message routing is not available', { code: 'RTC_MESSAGE_ROUTER_UNAVAILABLE' });
         }
-        const to = prior.replyAddress || event.recipient;
-        const sent = await this.rtcMessageRouter.send(session, {
-            commandId: `rtc:${eventKey}`,
-            to,
-            text: event.text || '',
-        });
-        const sid = `RT${key(`${session.accountSid}:${sent.id}:${to}`).slice(0, 32)}`;
+        const outbound = await this.#outbound(eventKey);
+        const to = outbound?.to || prior.replyAddress || event.recipient;
+        // RTC has its own transport, but it is still an SMS send and must obey
+        // the same account-scoped STOP/START state as REST messages.
+        await this.conversationStore.assertCanSend(streamToken, from, event.recipient || to);
+        let sent;
+        let sid;
+        if (outbound?.transport === 'rtc' && outbound.created) {
+            sent = { id: outbound.created.rtcRef, to };
+            sid = outbound.created.sid;
+        } else {
+            sent = await this.rtcMessageRouter.send(session, {
+                commandId: `rtc:${eventKey}`,
+                to,
+                text: event.text || '',
+            });
+            sid = `RT${key(`${session.accountSid}:${sent.id}:${to}`).slice(0, 32)}`;
+            await this.#saveOutbound(eventKey, `sfdc:${eventKey}`, durableAgentKey(session) || session.key, {
+                event,
+                transport: 'rtc',
+                to,
+                created: { sid, rtcRef: sent.id, direction: 'outbound-api', status: 'sent' },
+                media: [],
+                streamKey: streamToken,
+                from,
+            });
+        }
         await this.conversationStore.linkRtcMessage(streamToken, sent.id, sid, 'outbound-api');
         await this.store.correlate(sid, {
-            entryId: event.identifier,
+            entryId: event.identifier || eventKey,
             conversationIdentifier: event.conversationIdentifier,
             workItemId: event.workItemId,
             channelAddressIdentifier: from,
@@ -555,6 +649,7 @@ export class SfdcMessageBridge {
                 workItemId: correlation.workItemId,
                 conversationIdentifier: correlation.conversationIdentifier,
                 capacityWeight: this.capacityWeight,
+                routingCorrelationId: `agent-work:${correlation.workItemId}`,
             });
             correlation.agentWorkId = result.data?.agentWorkId || null;
             await this.store.correlate(correlation.messageSid, correlation);
@@ -573,11 +668,31 @@ export class SfdcMessageBridge {
         return !this.allowedAccountSid || session.accountSid === this.allowedAccountSid;
     }
 
+    async #sessionAllowed(session) {
+        if (!this.#allowed(session)) {
+            return false;
+        }
+        if (!this.sessionValidator) {
+            return true;
+        }
+        try {
+            this.sessionValidator(session);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     // Chooses the agent session that sends a Salesforce reply: the most recently
     // active live one. Sessions from several VoiceML accounts at once are
     // ambiguous, so nothing is sent until SFDC_VOICEML_ACCOUNT_SID names one.
     async #selectSession() {
-        const live = (await this.sessionStore.liveSessions()).filter((session) => this.#allowed(session));
+        const live = [];
+        for (const session of await this.sessionStore.liveSessions()) {
+            if (await this.#sessionAllowed(session)) {
+                live.push(session);
+            }
+        }
         if (live.length === 0) {
             return null;
         }
@@ -587,6 +702,40 @@ export class SfdcMessageBridge {
             return null;
         }
         return { session: live[0] };
+    }
+
+    async #outbound(eventKey) {
+        const row = await this.state.get('SELECT value FROM outbound_replies WHERE event_key = ? AND expires_at > ?', key(String(eventKey)), this.now());
+        return row ? this.state.open(row.value) : null;
+    }
+
+    async #saveOutbound(eventKey, jobId, agentKey, value) {
+        const previous = await this.#outbound(eventKey);
+        // A duplicate Pub/Sub delivery may arrive after VoiceML accepted the
+        // reply but before its correlation was saved. Never erase that accepted
+        // resource with the preliminary { event } record.
+        if (previous?.created && !value.created) {
+            return;
+        }
+        const time = this.now();
+        await this.state.run(
+            `INSERT INTO outbound_replies (event_key, job_id, agent_key, value, created, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (event_key) DO UPDATE SET
+                job_id = excluded.job_id,
+                agent_key = excluded.agent_key,
+                value = excluded.value,
+                created = excluded.created,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at`,
+            key(String(eventKey)),
+            jobId,
+            agentKey || key(String(eventKey)),
+            this.state.seal(value),
+            value.created?.sid || null,
+            time,
+            time + 7 * 24 * 60 * 60 * 1000,
+        );
     }
 
     async #record(job) {
@@ -666,9 +815,17 @@ export class SfdcMessageBridge {
     async #execute(job) {
         const { event } = job;
         if (job.kind === 'inbound') {
-            // Nothing is ever forwarded with a session that has logged out or expired.
+            // The agent's live session if there is one, otherwise its durable
+            // callback route; never the credentials of a session that has ended.
             const session = await this.sessionStore.getByKey(job.orderKey);
-            return (session && this.#allowed(session)) ? this.handleInbound(session, event) : null;
+            if (!session) {
+                // Kept with the failed jobs, where an operator can see and replay it.
+                throw new HttpError(410, 'The agent this message arrived for has no live session or callback route', { code: 'AGENT_ROUTE_EXPIRED' });
+            }
+            if (!await this.#sessionAllowed(session)) {
+                throw new HttpError(403, 'The agent binding is no longer valid', { code: 'AGENT_CONFIGURATION_CHANGED' });
+            }
+            return this.handleInbound(session, event);
         }
         if (job.kind === 'ack') {
             return this.handleDeliveryStatus(event);

@@ -201,6 +201,31 @@ describe('Salesforce messaging bridge: agent replies', () => {
         expect(await h.store.seen('42')).toBe(false);
     });
 
+    it('applies the opt-out check to RTC replies as well as REST replies', async () => {
+        const send = vi.fn();
+        const bridge = h.make({ rtcMessageRouter: { send } });
+        await bridge.remember(h.session.sessionToken, h.session);
+        await h.conversationStore.upsert(h.session.eventStreamKey, {
+            sid: 'SMcccccccccccccccccccccccccccccccc',
+            direction: 'inbound',
+            from: CUSTOMER_NUMBER,
+            to: CALLER_ID,
+            body: 'STOP',
+            transport: 'rtc',
+            replyAddress: 'sip:customer@example.com',
+        });
+        await h.store.correlate(OUTBOUND_SID, {
+            entryId: 'entry-1',
+            conversationIdentifier: 'conv-1',
+            direction: 'outbound-api',
+            transport: 'rtc',
+            replyAddress: 'sip:customer@example.com',
+        });
+        await expect(bridge.handleSfdcEvent(agentReply())).rejects.toMatchObject({ status: 400, code: 21610 });
+        expect(send).not.toHaveBeenCalled();
+        bridge.stop();
+    });
+
     it('never sends a partial reply when an attachment cannot be re-hosted', async () => {
         await h.bridge.remember(h.session.sessionToken, h.session);
         h.client.fetchAttachment.mockResolvedValue(new Response(Buffer.alloc(16, 0x1f)));

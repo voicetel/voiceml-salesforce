@@ -46,12 +46,13 @@ function normalizeMedia(media, index) {
 // did, and the account's opt-out state. Kept in the state database and sealed
 // there: a thread holds message bodies and phone numbers.
 export class ConversationStore {
-    constructor({ state, now = () => new Date() } = {}) {
+    constructor({ state, now = () => new Date(), listScanLimit = 2000 } = {}) {
         if (!state) {
             throw new Error('ConversationStore needs the state database');
         }
         this.state = state;
         this.now = now;
+        this.listScanLimit = listScanLimit;
     }
 
     async upsert(sessionToken, input, { direction = 'outbound-api', status = 'queued', now = this.now } = {}) {
@@ -67,10 +68,12 @@ export class ConversationStore {
             if (!previous) {
                 // The receipt arrived before the send did: keep it until then.
                 await this.state.run(
-                    'INSERT INTO pending_statuses (stream_key, sid, value) VALUES (?, ?, ?) ON CONFLICT (stream_key, sid) DO UPDATE SET value = EXCLUDED.value',
+                    `INSERT INTO pending_statuses (stream_key, sid, value, updated_at) VALUES (?, ?, ?, ?)
+                     ON CONFLICT (stream_key, sid) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
                     streamKey,
                     input.sid,
                     this.state.seal(input),
+                    this.now().getTime(),
                 );
                 return null;
             }
@@ -89,9 +92,12 @@ export class ConversationStore {
         return this.#message(key(sessionToken), sid);
     }
 
-    async list(sessionToken, { contact, limit = 50 } = {}) {
+    // Threads built from the agent's most recently handled messages, at most
+    // `scanLimit` of them, so a long history is not decrypted on every list.
+    async list(sessionToken, { contact, limit = 50, scanLimit = this.listScanLimit } = {}) {
         const threads = new Map();
-        for (const row of await this.state.all('SELECT position, value FROM threads WHERE stream_key = ? ORDER BY first_seen', key(sessionToken))) {
+        const rows = await this.state.all('SELECT position, value FROM threads WHERE stream_key = ? ORDER BY position DESC LIMIT ?', key(sessionToken), scanLimit);
+        for (const row of rows) {
             const message = this.state.open(row.value);
             if (!threads.has(message.contact)) {
                 threads.set(message.contact, { contact: message.contact, messages: [], lastActivity: null, position: -1 });
@@ -206,11 +212,12 @@ export class ConversationStore {
             await this.#applyOptOut(streamKey, input.to, input.from, action, time.getTime());
         }
         await this.state.run(
-            'INSERT INTO threads (stream_key, sid, position, first_seen, value) VALUES (?, ?, ?, ?, ?) ON CONFLICT (stream_key, sid) DO UPDATE SET position = EXCLUDED.position, value = EXCLUDED.value',
+            'INSERT INTO threads (stream_key, sid, position, first_seen, updated_at, value) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (stream_key, sid) DO UPDATE SET position = EXCLUDED.position, updated_at = EXCLUDED.updated_at, value = EXCLUDED.value',
             streamKey,
             sid,
             await this.state.counter('thread'),
             stored?.first_seen ?? time.getTime(),
+            time.getTime(),
             this.state.seal(message),
         );
         if (pendingRow) {

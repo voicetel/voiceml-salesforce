@@ -133,15 +133,80 @@ describe('Salesforce messaging bridge: inbound forwarding and receipts', () => {
         expect(await h.bridge.jobs.recover()).toBe(0);
     });
 
-    it('drops the forwarding a session had queued once that session logs out', async () => {
-        h.client.sendText.mockRejectedValue(new HttpError(503, 'Salesforce unavailable'));
+    it("keeps a customer's message queued for Salesforce after the agent's session ends", async () => {
+        h.client.sendText.mockRejectedValueOnce(new HttpError(503, 'Salesforce unavailable'));
+        const slow = h.make({ retryBaseDelayMs: 60000 });
+        // A webhook hands the bridge the agent's stored session.
+        const live = await h.sessionStore.getByToken(h.session.sessionToken);
+        await slow.accept(live, text());
+        await settle();
+        expect(await slow.pendingCount()).toBe(1);
+        await slow.forget(h.session.sessionToken, live);
+        await h.sessionStore.destroy(h.session.sessionToken);
+        expect(await slow.pendingCount()).toBe(1);
+        // Its retry comes due with nobody signed in, and still goes out.
+        h.clock.offset += 61000;
+        slow.kick();
+        expect(await slow.idle()).toBe(0);
+        expect(h.client.sendText).toHaveBeenCalledTimes(2);
+        expect(await slow.failedCount()).toBe(0);
+        expect(await h.store.bySid(INBOUND_SID)).toMatchObject({ conversationIdentifier: 'conv-1' });
+        slow.stop();
+    });
+
+    it('replays a failed inbound message, attachment included, after the agent signed out', async () => {
+        h.client.sendText.mockRejectedValueOnce(new HttpError(400, 'Rejected'));
+        const live = await h.sessionStore.getByToken(h.session.sessionToken);
+        await h.bridge.accept(live, inboundEvent());
+        expect(await h.bridge.idle()).toBe(0);
+        expect(await h.bridge.failedCount()).toBe(1);
+        await h.bridge.forget(h.session.sessionToken, live);
+        await h.sessionStore.destroy(h.session.sessionToken);
+        const [job] = await h.bridge.failedJobs();
+        expect(await h.bridge.replayFailed(job.id)).toBe('queued');
+        expect(await h.bridge.idle()).toBe(0);
+        expect(h.client.sendText).toHaveBeenCalledTimes(2);
+        expect(h.client.sendAttachment).toHaveBeenCalledOnce();
+        // The media is fetched with the agent's durable callback route.
+        expect(h.voicemlClient.fetchMedia).toHaveBeenCalledWith(expect.objectContaining({ callbackRoute: true, accountSid: live.accountSid }), expect.any(String));
+        expect(await h.bridge.failedCount()).toBe(0);
+    });
+
+    it('keeps a message whose agent has no route left with the failed jobs instead of discarding it', async () => {
+        h.client.sendText.mockRejectedValueOnce(new HttpError(503, 'Salesforce unavailable'));
+        const slow = h.make({ retryBaseDelayMs: 60000 });
+        // Recorded against the session itself, as work queued before inbound
+        // jobs were keyed to the agent was.
+        await slow.accept(h.session, text());
+        await settle();
+        const live = await h.sessionStore.getByToken(h.session.sessionToken);
+        // Expire the durable route without revoking the agent's work. The job
+        // must remain visible for operator replay, not be silently sent or
+        // discarded while no credential can fetch its media.
+        await h.sessionStore.destroy(live.sessionToken);
+        await h.state.run('DELETE FROM callback_routes WHERE agent_key = ?', live.agentKey);
+        h.clock.offset += 61000;
+        slow.kick();
+        expect(await slow.idle()).toBe(0);
+        expect(h.client.sendText).toHaveBeenCalledOnce();
+        const [failed] = await slow.failedJobs();
+        expect(failed).toMatchObject({ id: `inbound:${INBOUND_SID}` });
+        slow.stop();
+    });
+
+    it('moves work recorded against an ending session to its agent', async () => {
+        h.client.sendText.mockRejectedValueOnce(new HttpError(503, 'Salesforce unavailable'));
         const slow = h.make({ retryBaseDelayMs: 60000 });
         await slow.accept(h.session, text());
         await settle();
-        expect(await slow.pendingCount()).toBe(1);
-        await slow.forget(h.session.sessionToken);
-        expect(await slow.pendingCount()).toBe(0);
-        expect(h.client.sendText).toHaveBeenCalledOnce();
+        const live = await h.sessionStore.getByToken(h.session.sessionToken);
+        await slow.forget(h.session.sessionToken, live);
+        await h.sessionStore.destroy(h.session.sessionToken);
+        h.clock.offset += 61000;
+        slow.kick();
+        expect(await slow.idle()).toBe(0);
+        expect(h.client.sendText).toHaveBeenCalledTimes(2);
+        expect(await slow.failedCount()).toBe(0);
         slow.stop();
     });
 

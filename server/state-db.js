@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { agentKeyFrom } from './agent-key.js';
 import { chmod, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -205,6 +206,63 @@ const MIGRATIONS = [`
         expires_at INTEGER NOT NULL
     );
     CREATE INDEX rtc_messages_expiry ON rtc_messages (expires_at);
+`, `
+    -- Durable links between Salesforce Voice Calls and VoiceML calls/recordings.
+    CREATE TABLE call_links (
+        link_key      TEXT PRIMARY KEY,
+        agent_key     TEXT NOT NULL,
+        voice_call_id TEXT NOT NULL,
+        tenant        TEXT NOT NULL,
+        call_sid      TEXT,
+        created_at    INTEGER NOT NULL,
+        expires_at    INTEGER NOT NULL
+    );
+    CREATE INDEX call_links_call ON call_links (call_sid, agent_key);
+    CREATE INDEX call_links_expiry ON call_links (expires_at);
+
+    -- One durable job per recording, so duplicate or stale callbacks cannot
+    -- reset retries or overwrite a newer recording.
+    CREATE TABLE recording_jobs (
+        recording_sid TEXT PRIMARY KEY,
+        agent_key     TEXT NOT NULL,
+        call_sid      TEXT NOT NULL,
+        voice_call_id TEXT,
+        tenant        TEXT,
+        duration      REAL,
+        recorded_at   INTEGER NOT NULL,
+        synced        INTEGER NOT NULL DEFAULT 0,
+        attempts      INTEGER NOT NULL DEFAULT 0,
+        next_at       INTEGER NOT NULL DEFAULT 0,
+        created_at    INTEGER NOT NULL,
+        expires_at    INTEGER NOT NULL
+    );
+    CREATE INDEX recording_jobs_call ON recording_jobs (call_sid, agent_key);
+    CREATE INDEX recording_jobs_due ON recording_jobs (synced, next_at);
+    -- event_key is a hash of the Salesforce replay/entry ID. job_id links the
+    -- prepared reply to its durable forwarding job for revocation/replay.
+    CREATE TABLE outbound_replies (
+        event_key   TEXT PRIMARY KEY,
+        job_id      TEXT NOT NULL,
+        agent_key   TEXT NOT NULL,
+        value       TEXT NOT NULL,
+        created     TEXT,
+        created_at  INTEGER NOT NULL,
+        expires_at  INTEGER NOT NULL
+    );
+    CREATE INDEX outbound_replies_agent ON outbound_replies (agent_key, expires_at);
+    CREATE INDEX outbound_replies_expiry ON outbound_replies (expires_at);
+`, `
+    -- Bound retained message history and pending receipts by time.
+    ALTER TABLE threads ADD COLUMN updated_at INTEGER;
+    UPDATE threads SET updated_at = first_seen WHERE updated_at IS NULL;
+    CREATE INDEX threads_updated ON threads (updated_at);
+    CREATE INDEX threads_recent ON threads (stream_key, position);
+    ALTER TABLE pending_statuses ADD COLUMN updated_at INTEGER;
+    UPDATE pending_statuses SET updated_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE updated_at IS NULL;
+    CREATE INDEX pending_statuses_updated ON pending_statuses (updated_at);
+`, `
+    -- Replay progress is per browser session, not per agent route.
+    ALTER TABLE sessions ADD COLUMN delivered_seq INTEGER;
 `];
 
 // A sealed value is a version, a fresh 96-bit IV, and AES-256-GCM over JSON.
@@ -258,7 +316,7 @@ function migrate(database) {
 // A key other than the one that sealed the database would make every stored
 // value fail at use time. Refuse at startup instead, and say why.
 function verifyKey(database, key) {
-    for (const table of ['sessions', 'grants', 'events', 'jobs', 'correlations', 'threads', 'pending_statuses', 'uploads', 'callback_routes']) {
+    for (const table of ['sessions', 'grants', 'events', 'jobs', 'correlations', 'threads', 'pending_statuses', 'uploads', 'callback_routes', 'outbound_replies']) {
         const row = database.prepare(`SELECT value FROM ${table} LIMIT 1`).get();
         if (!row) {
             continue;
@@ -374,6 +432,22 @@ export class StateDatabase {
     // Removes a session with everything scoped to it. Grants are left to expire
     // on their own: a carrier may still be fetching media it was already given.
     async forgetSession(sessionKey) {
+        // Move legacy session-keyed inbound work to the durable agent before
+        // deleting the session. Otherwise expiry strands the job without a
+        // route even when the agent can sign in again.
+        const session = await this.get('SELECT agent_key, account_sid, value FROM sessions WHERE key = ?', sessionKey);
+        let agentKey = session?.agent_key;
+        if (!agentKey && session) {
+            try {
+                const value = this.open(session.value);
+                agentKey = agentKeyFrom(value.accountSid, value.identity);
+            } catch {
+                // A legacy row may not be sealed; there is no reliable agent to rekey to.
+            }
+        }
+        if (agentKey) {
+            await this.run("UPDATE jobs SET order_key = ? WHERE order_key = ? AND kind = 'inbound'", agentKey, sessionKey);
+        }
         // Legacy sessions kept their event log on the session row. Durable
         // agent routes share that log across sessions, so only session-only
         // rows are removed here; route streams are swept by their own expiry.
@@ -387,7 +461,8 @@ export class StateDatabase {
 
     // Deletes what has expired. Reads already ignore expired rows, so nothing
     // depends on when this runs; it only keeps the file small.
-    async sweep(now = this.#now()) {
+    // `threadRetentionMs` deletes messages not handled for that long.
+    async sweep(now = this.#now(), { threadRetentionMs = null } = {}) {
         const counts = {};
         await this.transaction(async () => {
             const expired = await this.all('SELECT key FROM sessions WHERE expires_at <= ?', now);
@@ -395,7 +470,27 @@ export class StateDatabase {
                 await this.forgetSession(key);
             }
             counts.sessions = expired.length;
+            // Threads and their pending receipts are deleted with an expired
+            // durable route. ConversationStore hashes the route stream key
+            // again when it keys those rows.
+            const expiredRoutes = await this.all('SELECT stream_key FROM callback_routes WHERE expires_at <= ?', now);
+            counts.threads = 0;
+            counts.pendingStatuses = 0;
+            for (const { stream_key: streamKey } of expiredRoutes) {
+                const threadKey = createHash('sha256').update(streamKey).digest('hex');
+                counts.threads += (await this.run('DELETE FROM threads WHERE stream_key = ?', threadKey)).changes;
+                counts.pendingStatuses += (await this.run('DELETE FROM pending_statuses WHERE stream_key = ?', threadKey)).changes;
+                await this.run('DELETE FROM rtc_messages WHERE stream_key = ?', threadKey);
+            }
             counts.callbackRoutes = (await this.run('DELETE FROM callback_routes WHERE expires_at <= ?', now)).changes;
+            if (threadRetentionMs > 0) {
+                const cutoff = now - threadRetentionMs;
+                // A pending receipt for a deleted thread must not be applied to
+                // a later message with the same SID.
+                await this.run('DELETE FROM pending_statuses WHERE (stream_key, sid) IN (SELECT stream_key, sid FROM threads WHERE COALESCE(updated_at, first_seen) <= ?)', cutoff);
+                counts.threads += (await this.run('DELETE FROM threads WHERE COALESCE(updated_at, first_seen) <= ?', cutoff)).changes;
+                counts.pendingStatuses += (await this.run('DELETE FROM pending_statuses WHERE updated_at <= ?', cutoff)).changes;
+            }
             const orphans = await this.all(
                 `SELECT stream_key FROM event_streams
                  WHERE stream_key NOT IN (SELECT stream_key FROM sessions WHERE event_stream_key IS NULL)
@@ -416,6 +511,9 @@ export class StateDatabase {
             counts.uploads = (await this.run('DELETE FROM uploads WHERE expires_at <= ?', now)).changes;
             counts.rtcMessages = (await this.run('DELETE FROM rtc_messages WHERE expires_at <= ?', now)).changes;
             counts.activeVoiceCalls = (await this.run('DELETE FROM active_voice_calls WHERE expires_at <= ?', now)).changes;
+            counts.callLinks = (await this.run('DELETE FROM call_links WHERE expires_at <= ?', now)).changes;
+            counts.recordingJobs = (await this.run('DELETE FROM recording_jobs WHERE expires_at <= ?', now)).changes;
+            counts.outboundReplies = (await this.run('DELETE FROM outbound_replies WHERE expires_at <= ?', now)).changes;
         });
         return counts;
     }

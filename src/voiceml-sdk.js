@@ -1187,12 +1187,18 @@ export class VoiceMLSdk {
         return new RecordingToggleResult({ isRecordingPaused, contactId: record.callId });
     }
 
+    // The connector server writes a finished recording to its Voice Call, even
+    // after this call has left memory. This write covers a call the server
+    // could not link, and is the same update, so writing twice is harmless.
     async handleRecording(event) {
         const record = this.#recordByEvent(event);
         if (!record || !event.recordingSid) {
             return;
         }
         record.recordingSid = event.recordingSid;
+        if (event.status && event.status !== 'completed') {
+            return;
+        }
         const scrt = this.#scrtTarget(record);
         if (!scrt) {
             return;

@@ -161,3 +161,52 @@ describe('conversation store', () => {
         expect((await store.upsert(session.eventStreamKey, { sid: 'SMpending', direction: 'outbound-api', from: CALLER_ID, to: CUSTOMER_NUMBER, body: '' })).status).toBe('delivered');
     });
 });
+
+describe('conversation retention', () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const inbound = (sid, at, contact = CUSTOMER_NUMBER) => ({ sid, direction: 'inbound', from: contact, to: CALLER_ID, body: 'Hi', date_created: new Date(at).toISOString() });
+    let state;
+    afterEach(async () => {
+        await state.close();
+    });
+
+    it('deletes threads not handled within the retention period, and keeps recent ones', async () => {
+        state = await testState();
+        let time = Date.parse('2026-01-01T00:00:00Z');
+        const store = new ConversationStore({ state, now: () => new Date(time) });
+        await store.upsert(SESSION, inbound('SM' + 'a'.repeat(32), time));
+        time += 80 * DAY;
+        await store.upsert(SESSION, inbound('SM' + 'b'.repeat(32), time));
+        const swept = await state.sweep(time + 20 * DAY, { threadRetentionMs: 90 * DAY });
+        expect(swept.threads).toBe(1);
+        const [thread] = await store.list(SESSION);
+        expect(thread.messages.map((message) => message.sid)).toEqual(['SM' + 'b'.repeat(32)]);
+    });
+
+    it("deletes an agent's threads once its callback route expires", async () => {
+        state = await testState();
+        let now = Date.parse('2026-01-01T00:00:00Z');
+        const sessionStore = new SessionStore({ state, now: () => now, callbackRouteTtlSeconds: 60 });
+        const store = new ConversationStore({ state, now: () => new Date(now) });
+        const created = await sessionStore.create(sessionCredentials());
+        await store.upsert(created.eventStreamKey, inbound('SM' + 'c'.repeat(32), now));
+        await sessionStore.destroy(created.sessionToken);
+        expect(await store.list(created.eventStreamKey)).toHaveLength(1);
+        now += 61000;
+        expect((await state.sweep(now)).threads).toBe(1);
+        expect(await store.list(created.eventStreamKey)).toEqual([]);
+    });
+
+    it('lists threads from the most recently handled messages only', async () => {
+        state = await testState();
+        let time = Date.parse('2026-01-01T00:00:00Z');
+        const store = new ConversationStore({ state, now: () => new Date(time), listScanLimit: 2 });
+        await store.upsert(SESSION, inbound('SM' + '1'.repeat(32), time, '+16315550101'));
+        time += 1000;
+        await store.upsert(SESSION, inbound('SM' + '2'.repeat(32), time, '+16315550102'));
+        time += 1000;
+        await store.upsert(SESSION, inbound('SM' + '3'.repeat(32), time, '+16315550103'));
+        const threads = await store.list(SESSION);
+        expect(threads.map((thread) => thread.contact)).toEqual(['+16315550103', '+16315550102']);
+    });
+});

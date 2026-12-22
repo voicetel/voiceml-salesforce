@@ -207,6 +207,15 @@ describe('connector message lifecycle', () => {
         await eventHub.publish({ eventStreamToken: 'stream-nobody-owns' }, { type: 'recording' });
         const old = path.join(directory, 'MEold.jpg');
         await writeFile(old, 'stale upload');
+        // Only uploads tracked by the connector are retention candidates.
+        await state.run(
+            'INSERT INTO uploads (key, file_path, value, created_at, expires_at) VALUES (?, ?, ?, ?, ?)',
+            'old-upload',
+            old,
+            state.seal({ filePath: old }),
+            Date.now() - 10 * 86400 * 1000,
+            Date.now() + 86400 * 1000,
+        );
         const past = new Date(Date.now() - 10 * 86400 * 1000);
         await utimes(old, past, past);
 

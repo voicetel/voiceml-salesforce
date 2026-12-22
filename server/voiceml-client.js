@@ -1,4 +1,4 @@
-import { HttpError, request, requestJson, requireFields, requireSid } from './http.js';
+import { DEFAULT_STREAM_IDLE_TIMEOUT_MS, HttpError, request, requestJson, requireFields, requireSid } from './http.js';
 
 function authorization(session) {
     return `Basic ${Buffer.from(`${session.accountSid}:${session.apiKey}`).toString('base64')}`;
@@ -28,9 +28,10 @@ function formBody(form) {
 }
 
 export class VoiceMLClient {
-    constructor({ fetchImpl = globalThis.fetch, timeoutMs = 12000, allowedBaseUrls = [] } = {}) {
+    constructor({ fetchImpl = globalThis.fetch, timeoutMs = 12000, idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS, allowedBaseUrls = [] } = {}) {
         this.fetch = fetchImpl;
         this.timeoutMs = timeoutMs;
+        this.idleTimeoutMs = idleTimeoutMs;
         this.allowedBaseUrls = allowedBaseUrls;
     }
 
@@ -60,8 +61,11 @@ export class VoiceMLClient {
         return url;
     }
 
-    async #json(session, path, { method = 'GET', form, query } = {}) {
+    async #json(session, path, { method = 'GET', form, query, idempotencyKey } = {}) {
         const headers = { Authorization: authorization(session), Accept: 'application/json' };
+        if (idempotencyKey) {
+            headers['Idempotency-Key'] = idempotencyKey;
+        }
         let body;
         if (form !== undefined) {
             headers['Content-Type'] = 'application/x-www-form-urlencoded';
@@ -142,7 +146,7 @@ export class VoiceMLClient {
         return this.#json(session, `/Recordings/${recordingSid}`);
     }
 
-    getRecordingAudio(session, recordingSid, range) {
+    getRecordingAudio(session, recordingSid, range, options = {}) {
         requireSid(recordingSid, 'RE');
         const headers = { Authorization: authorization(session), Accept: 'audio/*' };
         if (range) {
@@ -152,6 +156,9 @@ export class VoiceMLClient {
         return request(this.fetch, new URL(`${base}/2010-04-01/Accounts/${session.accountSid}/Recordings/${recordingSid}.wav`), {
             headers,
             timeoutMs: this.timeoutMs,
+            stream: true,
+            idleTimeoutMs: this.idleTimeoutMs,
+            ...options,
         });
     }
 
@@ -176,7 +183,12 @@ export class VoiceMLClient {
         if (message.ValidityPeriod !== undefined && (!Number.isInteger(message.ValidityPeriod) || message.ValidityPeriod < 1 || message.ValidityPeriod > 36000)) {
             throw new HttpError(400, 'ValidityPeriod must be between 1 and 36000 seconds', { code: 'INVALID_VALIDITY_PERIOD' });
         }
-        return this.#json(session, '/Messages', { method: 'POST', form: message });
+        const { IdempotencyKey, idempotencyKey, ...form } = message;
+        return this.#json(session, '/Messages', {
+            method: 'POST',
+            form,
+            idempotencyKey: IdempotencyKey || idempotencyKey,
+        });
     }
 
     getMessage(session, messageSid) {
@@ -205,7 +217,7 @@ export class VoiceMLClient {
         return this.#json(session, `/Messages/${messageSid}/Media/${mediaSid}`);
     }
 
-    fetchMedia(session, mediaUrl, range) {
+    fetchMedia(session, mediaUrl, range, options = {}) {
         const url = new URL(mediaUrl);
         const base = this.validateBaseUrl(session.baseUrl);
         if (url.protocol !== 'https:' || url.origin !== base) {
@@ -215,6 +227,12 @@ export class VoiceMLClient {
         if (range) {
             headers.Range = range;
         }
-        return request(this.fetch, url, { headers, timeoutMs: this.timeoutMs });
+        return request(this.fetch, url, {
+            headers,
+            timeoutMs: this.timeoutMs,
+            stream: true,
+            idleTimeoutMs: this.idleTimeoutMs,
+            ...options,
+        });
     }
 }

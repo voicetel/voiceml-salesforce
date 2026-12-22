@@ -16,7 +16,7 @@ export function createRecordingLink({ secret, publicBaseUrl, grantId, expiresAt 
 }
 
 export function verifyRecordingLink({ secret, grantId, expiresAt, suppliedSignature, now = Date.now() }) {
-    if (!secret || !expiresAt || !suppliedSignature || expiresAt < now) {
+    if (!secret || !expiresAt || !suppliedSignature || expiresAt <= now) {
         throw new HttpError(403, 'Recording link is invalid or expired', { code: 'RECORDING_LINK_INVALID' });
     }
     const expected = Buffer.from(signature(secret, grantId, expiresAt));

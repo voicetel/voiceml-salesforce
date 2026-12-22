@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { agentBindingHash, agentKeyForSession, agentKeyFrom } from './agent-key.js';
 import { HttpError } from './http.js';
 
 // A session may act only on this many of the Voice Calls it created, the newest first.
@@ -23,12 +24,8 @@ function key(value) {
 const ACTIVE_VOICE_CALL_TTL_MS = 24 * 60 * 60 * 1000;
 
 // The agent behind a session, independent of the session itself.
-function agentKeyFrom(accountSid, identity) {
-    return key(`${String(accountSid || '').toLowerCase()}:${identity || ''}`);
-}
-
 function agentKey(session) {
-    return agentKeyFrom(session.accountSid, session.identity);
+    return agentKeyForSession(session);
 }
 
 function token() {
@@ -82,6 +79,7 @@ export class SessionStore {
                     accountSid,
                     identity,
                     webhookId: previous.webhookId,
+                    bindingHash: agentBindingHash({ accountSid, signingKeySid, signingKeySecret, outgoingApplicationSid, accessKeySha256, sipDomain, sipServer, apiKey }),
                 };
                 await this.state.run(
                     'UPDATE callback_routes SET value = ?, updated_at = ?, expires_at = ? WHERE agent_key = ?',
@@ -92,7 +90,7 @@ export class SessionStore {
                 );
             } else {
                 const webhookId = token();
-                route = { webhookId, apiKey, baseUrl, accountSid, identity };
+                route = { webhookId, apiKey, baseUrl, accountSid, identity, bindingHash: agentBindingHash({ accountSid, signingKeySid, signingKeySecret, outgoingApplicationSid, accessKeySha256, sipDomain, sipServer, apiKey }) };
                 await this.state.run(
                     'INSERT INTO callback_routes (agent_key, account_sid, identity, webhook_key, stream_key, value, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                     routeKey,
@@ -106,10 +104,11 @@ export class SessionStore {
                 );
             }
             const routeRow = await this.state.get('SELECT stream_key FROM callback_routes WHERE agent_key = ?', routeKey);
+            const progress = await this.state.get('SELECT delivered_seq FROM event_streams WHERE stream_key = ?', routeRow.stream_key);
             // The session keeps its own random webhook key column for compatibility,
             // while the public URL uses the durable agent route ID.
             await this.state.run(
-                'INSERT INTO sessions (key, stream_key, webhook_key, account_sid, base_url, csrf_hash, value, last_active_at, expires_at, agent_key, event_stream_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'INSERT INTO sessions (key, stream_key, webhook_key, account_sid, base_url, csrf_hash, value, last_active_at, expires_at, agent_key, event_stream_key, delivered_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 sessionKey,
                 key(eventStreamToken),
                 key(`${route.webhookId}:${sessionToken}`),
@@ -134,6 +133,7 @@ export class SessionStore {
                 expiresAt,
                 routeKey,
                 routeRow.stream_key,
+                progress?.delivered_seq ?? 0,
             );
             return { route, streamKey: routeRow.stream_key };
         });
@@ -195,6 +195,7 @@ export class SessionStore {
                 ...(context.apiKey ? { apiKey: context.apiKey, baseUrl: context.baseUrl } : {}),
                 webhookId: context.webhookId,
                 eventStreamKey: context.eventStreamKey,
+                bindingHash: context.bindingHash,
             };
         }
         // Sessions created before durable routes keep their original lookup.
@@ -296,11 +297,51 @@ export class SessionStore {
         this.activity.delete(sessionKey);
     }
 
+    // Revokes every session and durable route for one agent. Used when its
+    // server-side binding is removed or rotated.
+    async destroyAgent(agentKey) {
+        if (!agentKey) {
+            return;
+        }
+        const sessions = await this.state.all('SELECT key FROM sessions WHERE agent_key = ?', agentKey);
+        const route = await this.state.get('SELECT stream_key FROM callback_routes WHERE agent_key = ?', agentKey);
+        await this.state.transaction(async () => {
+            // Revocation also revokes Salesforce replies prepared for this
+            // agent. Inbound customer work stays durable for a later valid
+            // route, but can never send with the revoked binding.
+            for (const row of await this.state.all('SELECT job_id FROM outbound_replies WHERE agent_key = ?', agentKey)) {
+                await this.state.run('DELETE FROM jobs WHERE id = ?', row.job_id);
+            }
+            await this.state.run('DELETE FROM grants WHERE session_key = ?', agentKey);
+            for (const { key: sessionKey } of sessions) {
+                await this.state.run('DELETE FROM grants WHERE session_key = ? AND revokable = 1', sessionKey);
+                await this.state.forgetSession(sessionKey);
+                this.activity.delete(sessionKey);
+            }
+            if (route) {
+                const threadKey = createHash('sha256').update(route.stream_key).digest('hex');
+                await this.state.run('DELETE FROM threads WHERE stream_key = ?', threadKey);
+                await this.state.run('DELETE FROM pending_statuses WHERE stream_key = ?', threadKey);
+                await this.state.run('DELETE FROM rtc_messages WHERE stream_key = ?', threadKey);
+                await this.state.run('DELETE FROM events WHERE stream_key = ?', route.stream_key);
+                await this.state.run('DELETE FROM event_streams WHERE stream_key = ?', route.stream_key);
+                await this.state.run('DELETE FROM callback_routes WHERE agent_key = ?', agentKey);
+            }
+            await this.state.run('DELETE FROM active_voice_calls WHERE agent_key = ?', agentKey);
+            await this.state.run('DELETE FROM call_links WHERE agent_key = ?', agentKey);
+            await this.state.run('DELETE FROM recording_jobs WHERE agent_key = ?', agentKey);
+            await this.state.run('DELETE FROM outbound_replies WHERE agent_key = ?', agentKey);
+        });
+    }
+
     // `extra` may carry `kind`, `revokable` and `reuseKey`. A reusable grant is
     // returned again while it lives, so repeatedly listing a conversation does
     // not mint a fresh grant for every attachment each time.
     async createRecordingGrant(sessionToken, session, recordingSid, callId, ttlSeconds, extra = {}) {
-        const sessionKey = key(sessionToken || '');
+        // Grants made from a durable route belong to the agent, not to the
+        // empty token of a logged-out browser. This lets agent revocation
+        // revoke those grants as well as tab-scoped grants.
+        const sessionKey = sessionToken ? key(sessionToken) : (session.callbackRoute || session.agentKey ? session.agentKey : key(''));
         const reuseKey = extra.reuseKey ? `${sessionKey}:${extra.reuseKey}` : null;
         const time = this.now();
         const expiresAt = time + ttlSeconds * 1000;
@@ -383,6 +424,7 @@ export class SessionStore {
             apiKey: value.apiKey,
             webhookId: value.webhookId,
             eventStreamKey: row.stream_key,
+            bindingHash: value.bindingHash || null,
             eventStreamToken: null,
             sessionToken: null,
             csrfToken: null,
