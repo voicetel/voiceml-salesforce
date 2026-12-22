@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import avro from 'avro-js';
 import { describe, expect, it, vi } from 'vitest';
-import { SfdcPubSubClient } from '../server/sfdc-pubsub-client.js';
+import { SfdcPubSubClient, isReplayRefusal } from '../server/sfdc-pubsub-client.js';
 
 const SCHEMA = { type: 'record', name: 'CloudEvent', fields: [{ name: 'Payload', type: 'bytes' }] };
 const schemaType = avro.parse(SCHEMA);
@@ -80,6 +80,67 @@ function makeClient({ store = null, client = fakeClient(), logger = { error: vi.
 }
 
 describe('Pub/Sub settlement review regressions', () => {
+    it('settles successful zero-argument legacy handlers', async () => {
+        const store = fakeReplayStore();
+        const { pubsub, client } = makeClient({ store });
+        try {
+            await pubsub.start(() => {});
+            client.subscriptions[0].emit('data', batch([11]));
+            await tick();
+            expect(pubsub.committedReplayId).toEqual(replayId(11));
+            expect(store.save).toHaveBeenCalledWith(replayId(11));
+        } finally {
+            await pubsub.stop();
+        }
+    });
+
+    it('rolls back a pending zero-argument handler on stream error', async () => {
+        const { pubsub, client } = makeClient();
+        let finishHandler;
+        try {
+            await pubsub.start(() => new Promise((resolve) => { finishHandler = resolve; }));
+            client.subscriptions[0].emit('data', batch([11]));
+            await tick();
+            client.subscriptions[0].emit('error', new Error('stream reset'));
+            finishHandler();
+            await tick(10);
+            expect(pubsub.committedReplayId).toBeNull();
+            expect(client.subscriptions[1].write).toHaveBeenNthCalledWith(1, {
+                topicName: TOPIC,
+                numRequested: 5,
+                replayPreset: 1,
+            });
+        } finally {
+            await pubsub.stop();
+        }
+    });
+
+    it('rolls back received data that has not reached its queued handler', async () => {
+        const store = fakeReplayStore({ stored: null });
+        const { pubsub, client } = makeClient({ store });
+        try {
+            await pubsub.start((event, settle) => settle());
+            const subscription = client.subscriptions[0];
+            subscription.emit('data', batch([11]));
+            subscription.emit('error', new Error('stream reset'));
+            await tick(10);
+            expect(pubsub.committedReplayId).toBeNull();
+            expect(store.clear).not.toHaveBeenCalled();
+            expect(client.subscriptions[1].write).toHaveBeenNthCalledWith(1, {
+                topicName: TOPIC,
+                numRequested: 5,
+                replayPreset: 1,
+            });
+        } finally {
+            await pubsub.stop();
+        }
+    });
+
+    it('does not classify replay subscription permission errors as cursor refusals', () => {
+        const error = Object.assign(new Error('3 INVALID_ARGUMENT: replay subscription permission denied'), { code: 3 });
+        expect(isReplayRefusal(error, { resumed: true, received: false })).toBe(false);
+    });
+
     it('does not ack an event when the handler throws after requesting settlement', async () => {
         const store = fakeReplayStore();
         const { pubsub, client } = makeClient({ store });

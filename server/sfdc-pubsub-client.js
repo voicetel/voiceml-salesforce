@@ -106,7 +106,8 @@ export class SfdcPubSubClient {
 
     // `onEvent(event, settle)` receives each event and calls `settle()` once the
     // event needs nothing more. Only settled events advance the stored position,
-    // so a restart replays whatever was still in flight.
+    // so a restart replays whatever was still in flight. Zero-argument handlers
+    // are legacy fire-and-forget handlers and settle after a successful return.
     async start(onEvent) {
         if (!this.topicName) {
             throw new Error('Salesforce Pub/Sub topic is required');
@@ -288,6 +289,7 @@ export class SfdcPubSubClient {
         if (events.length > 0) {
             this.streamReceived = true;
         }
+        const autoSettle = typeof this.onEvent === 'function' && this.onEvent.length === 0;
         let failure = null;
         try {
             for (const event of events) {
@@ -320,6 +322,8 @@ export class SfdcPubSubClient {
                             // completed successfully; otherwise a throw would be acked.
                             entry.settleRequested = false;
                             this.#ack(entry);
+                        } else if (autoSettle && entry.active) {
+                            this.#ack(entry);
                         }
                     }
                 } catch (error) {
@@ -351,7 +355,6 @@ export class SfdcPubSubClient {
         const entry = {
             replayId,
             subscription,
-            legacyFireAndForget: typeof this.onEvent === 'function' && this.onEvent.length === 0,
             settled: false,
             failed: false,
             active: true,
@@ -430,9 +433,10 @@ export class SfdcPubSubClient {
     #invalidateUnsettled() {
         const first = this.unsettled.findIndex((entry) => !entry.settled);
         if (first === -1) {
-            // If a durable write is still in flight, do not resume from an event
-            // whose commit has not completed yet.
-            if (this.replayStore && this.commitInFlight) {
+            // A durable write may still be in flight. Also roll back when data was
+            // received but its queued handler had not tracked an entry yet; otherwise
+            // a no-cursor reconnect could incorrectly select LATEST and skip it.
+            if ((this.replayStore && this.commitInFlight) || this.streamReceived) {
                 this.#rollbackCursor();
             }
             return;
@@ -444,13 +448,8 @@ export class SfdcPubSubClient {
         }
         // Returning from a handler is not settlement: its callback may still be
         // pending. Retry every such entry from the committed position (or EARLIEST
-        // when none exists). The sole compatibility exception is the legacy
-        // zero-argument, stateless handler, which cannot declare a settle callback;
-        // retain its existing in-process receive-cursor resume behavior.
-        const preserveReceiveCursor = !this.replayStore && discarded.every((entry) => entry.legacyFireAndForget);
-        if (!preserveReceiveCursor) {
-            this.#rollbackCursor();
-        }
+        // when none exists).
+        this.#rollbackCursor();
         if (!this.commitInFlight) {
             this.#commit();
         }
@@ -480,6 +479,9 @@ export class SfdcPubSubClient {
         this.subscription = null;
         this.streamFresh = true;
         this.logger.error(`Salesforce Pub/Sub refused the stored replay position; recovering from a safe replay position: ${error.message}`);
+        // With no backlog, retain Salesforce's documented LATEST recovery (and the
+        // existing client contract). Backlog and clear failures use EARLIEST instead
+        // of risking a skip of events that have already been received.
         this.#clearReplayPosition({ fromEarliest: hasBacklog });
 
         // The revision invalidates the old save's cursor update. Wait for that save
