@@ -24,6 +24,7 @@ import { CALL_SID, CONFERENCE, SessionStore, VENDOR_CALL_KEY, VOICE_CALL } from 
 import { TurnCredentialService } from './turn-credentials.js';
 import { VoiceMLClient } from './voiceml-client.js';
 import { normalizeVoiceMLWebhook, verifyVoiceMLSignature } from './voiceml-events.js';
+import { RecordingSync } from './recording-sync.js';
 
 const SYNC_CONCURRENCY = 4;
 const MAX_MEDIA_URLS = 10;
@@ -471,6 +472,20 @@ export function createApp({
     app.locals.sfdcMessageBridge?.start().catch((error) => {
         console.error(`Salesforce bridge could not resume queued work: ${error.message}`);
     });
+    // Recordings are written to their Voice Call by the server, which outlives
+    // the call, the tab and a restart. Only a deployment that may call SCRT has any.
+    const recordingSync = new RecordingSync({
+        state,
+        scvClient,
+        sessionStore,
+        publicBaseUrl: config.publicBaseUrl,
+        recordingLinkSecret: config.recordingLinkSecret,
+        recordingLinkTtlSeconds: config.recordingLinkTtlSeconds,
+    });
+    app.locals.recordingSync = recordingSync;
+    if (Boolean(config.scvOrgId) || (config.scvAllowedOrgIds?.size || 0) > 0 || config.scvAllowInsecureDev === true) {
+        recordingSync.kick();
+    }
 
     app.use((req, res, next) => {
         res.set({
@@ -670,6 +685,7 @@ export function createApp({
                 recorded = await eventHub.record(session, event);
             }
             await app.locals.sfdcMessageBridge?.record(session, event);
+            await recordingSync.record(session, event);
         });
         if (!retained || recorded) {
             eventHub.deliver(session, event, recorded?.seq ?? null);
@@ -680,6 +696,9 @@ export function createApp({
         // neither delays the agent nor turns the callback into a failure.
         if (app.locals.sfdcMessageBridge) {
             inBackground(`take a ${event.type} event`, () => app.locals.sfdcMessageBridge.resume(session));
+        }
+        if (event.type === 'recording') {
+            recordingSync.kick();
         }
     }));
 
@@ -938,6 +957,7 @@ export function createApp({
         if (result?.data?.voiceCallId) {
             await sessionStore.own(req.voicemlSession, VOICE_CALL, result.data.voiceCallId);
             await sessionStore.trackActiveVoiceCall(req.voicemlSession, result.data.voiceCallId, tenant);
+            await recordingSync.link(req.voicemlSession, { vendorCallKey: req.body.vendorCallKey, voiceCallId: result.data.voiceCallId, tenant });
         }
         send(res, result, 201);
     }));
@@ -1030,6 +1050,7 @@ export function createApp({
             throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
         }
         await sessionStore.own(req.voicemlSession, CALL_SID, req.params.callSid);
+        await recordingSync.attachCallSid(req.voicemlSession, req.body.vendorCallKey, req.params.callSid);
         res.json({ success: true });
     }));
 
