@@ -68,10 +68,12 @@ export class ConversationStore {
             if (!previous) {
                 // The receipt arrived before the send did: keep it until then.
                 await this.state.run(
-                    'INSERT INTO pending_statuses (stream_key, sid, value) VALUES (?, ?, ?) ON CONFLICT (stream_key, sid) DO UPDATE SET value = EXCLUDED.value',
+                    `INSERT INTO pending_statuses (stream_key, sid, value, updated_at) VALUES (?, ?, ?, ?)
+                     ON CONFLICT (stream_key, sid) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
                     streamKey,
                     input.sid,
                     this.state.seal(input),
+                    this.now().getTime(),
                 );
                 return null;
             }

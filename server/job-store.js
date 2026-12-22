@@ -24,6 +24,10 @@ export class JobStore {
     async enqueue({ id, kind, orderKey = null, state = 'queued', value, runAt = this.now() }) {
         const time = this.now();
         return this.state.transaction(async () => {
+            // An expired id must not prevent a genuinely new delivery from
+            // being recorded. Live jobs still join by id and never reset retry
+            // state when VoiceML or Salesforce delivers them again.
+            await this.state.run('DELETE FROM jobs WHERE expires_at <= ?', time);
             const pending = (await this.state.get(
                 "SELECT COUNT(*) AS count FROM jobs WHERE state IN ('queued', 'running', 'parked') AND expires_at > ?",
                 time,
@@ -66,7 +70,7 @@ export class JobStore {
 
     // A process that stopped left its running jobs unfinished; they run again.
     async recover() {
-        return (await this.state.run("UPDATE jobs SET state = 'queued' WHERE state = 'running'")).changes;
+        return (await this.state.run("UPDATE jobs SET state = 'queued', run_at = ? WHERE state = 'running' AND expires_at > ?", this.now(), this.now())).changes;
     }
 
     // The job to run next: the oldest due job whose ordering key is idle.
@@ -75,7 +79,7 @@ export class JobStore {
     // time waits for that job.
     async next(active) {
         const time = this.now();
-        const rows = await this.state.all("SELECT id, kind, order_key, attempts, run_at, value FROM jobs WHERE state = 'queued' ORDER BY position");
+        const rows = await this.state.all("SELECT id, kind, order_key, attempts, run_at, value FROM jobs WHERE state = 'queued' AND expires_at > ? ORDER BY position", time);
         const blocked = new Set();
         for (const row of rows) {
             const due = row.run_at <= time;
@@ -176,8 +180,9 @@ export class JobStore {
 
     // Queues every parked job and returns what it is for.
     async releaseParked() {
-        const parked = await this.state.all("SELECT value FROM jobs WHERE state = 'parked' ORDER BY position");
-        await this.state.run("UPDATE jobs SET state = 'queued', run_at = ? WHERE state = 'parked'", this.now());
+        const time = this.now();
+        const parked = await this.state.all("SELECT value FROM jobs WHERE state = 'parked' AND expires_at > ? ORDER BY position", time);
+        await this.state.run("UPDATE jobs SET state = 'queued', run_at = ? WHERE state = 'parked' AND expires_at > ?", time, time);
         return parked.map((row) => this.state.open(row.value));
     }
 
@@ -185,6 +190,9 @@ export class JobStore {
     // tied to a session, so it outlives the one it would have been sent from.
     // Moves unfinished work from one ordering key to another.
     async rekey(from, to) {
+        if (!from || !to || from === to) {
+            return 0;
+        }
         return (await this.state.run('UPDATE jobs SET order_key = ? WHERE order_key = ?', to, from)).changes;
     }
 

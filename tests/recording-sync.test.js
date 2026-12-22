@@ -82,10 +82,12 @@ describe('recordings are written to their Voice Call by the server', () => {
         const [[writtenTenant, voiceCallId, update]] = recordingWrites();
         expect(writtenTenant).toMatchObject({ orgId: tenant().orgId });
         expect(voiceCallId).toBe(VOICE_CALL);
-        expect(update).toEqual({
-            recordingLocation: `${appConfig().publicBaseUrl}/api/public/recordings/${RECORDING_SID}/content`,
-            totalRecordingDuration: 42,
-        });
+        expect(update.totalRecordingDuration).toBe(42);
+        const recordingUrl = new URL(update.recordingLocation);
+        expect(recordingUrl.origin).toBe(appConfig().publicBaseUrl);
+        expect(recordingUrl.pathname).toMatch(/^\/api\/public\/recordings\/[^/]+\/content$/);
+        expect(recordingUrl.searchParams.get('signature')).toBeTruthy();
+        expect(recordingUrl.searchParams.get('expires')).toBeTruthy();
         expect(await app.locals.recordingSync.counts()).toEqual({ pending: 0, failed: 0 });
     });
 
@@ -117,7 +119,7 @@ describe('recordings are written to their Voice Call by the server', () => {
             headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Twilio-Signature': signatureFor(url, completed, sessionCredentials().apiKey) },
             body: new URLSearchParams(completed),
         });
-        expect(response.status).toBe(204);
+        expect(response.status).toBe(403);
         await app.locals.recordingSync.kick();
         expect(recordingWrites()).toHaveLength(0);
     });

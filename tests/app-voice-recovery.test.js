@@ -154,11 +154,12 @@ describe('account binding, SIP edge and orphaned Voice Calls', () => {
     });
 
     it("closes another session's calls only once its tab is gone, and not in the first minute after a restart", async () => {
-        await start();
+        const secondAgent = { ...agentCredentials(), signingKeySid: `SK${'4'.repeat(32)}`, outgoingApplicationSid: `AP${'4'.repeat(32)}`, accessKeySha256: '4'.repeat(64) };
+        await start({ voicemlAgents: new Map([['agent1', agentCredentials()], ['agent2', secondAgent]]) });
         const previous = await sessionStore.create(sessionCredentials());
         const left = await createCall(as(previous), 'scv-old');
         const current = await sessionStore.create(sessionCredentials());
-        const otherAgent = await sessionStore.create({ ...sessionCredentials(), identity: 'agent2' });
+        const otherAgent = await sessionStore.create({ ...sessionCredentials(), ...secondAgent, identity: 'agent2' });
         await createCall(as(otherAgent), 'scv-agent2');
 
         // Just started: the previous tab may simply not have reconnected yet.

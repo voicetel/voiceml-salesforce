@@ -110,6 +110,9 @@ async function verify(page, config) {
         assert.equal(denied.status(), 403);
         await page.locator('#login-error').waitFor({ state: 'visible' });
         await page.locator('[name=agentAccessKey]').fill(agent.agentAccessKey);
+        if (agent.apiKey) {
+            await page.locator('[name=apiKey]').fill(agent.apiKey);
+        }
         console.log('PASS: rejected invalid agent credentials');
     }
     const tokens = [];

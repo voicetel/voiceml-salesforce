@@ -9,12 +9,17 @@ const form = document.getElementById('login-form');
 const errorElement = document.getElementById('login-error');
 const submit = form.querySelector('button[type="submit"]');
 const api = new ConnectorApi();
+const LOGIN_ERROR_MESSAGE = 'Unable to connect. Check your details and try again.';
+
+function clearPasswordFields() {
+    form.elements.apiKey.value = '';
+    form.elements.agentAccessKey.value = '';
+}
 
 function finishLogin(voiceml) {
     document.getElementById('webhook-url').value = voiceml.webhookUrl;
     document.getElementById('callback-details').hidden = false;
-    form.elements.apiKey.value = '';
-    form.elements.agentAccessKey.value = '';
+    clearPasswordFields();
     submit.textContent = 'Connected';
 }
 
@@ -28,7 +33,7 @@ form.addEventListener('submit', async (event) => {
     try {
         const voiceml = await api.createSession({
             accountSid: values.accountSid.trim(),
-            apiKey: values.apiKey,
+            ...(values.apiKey?.trim() ? { apiKey: values.apiKey } : {}),
             baseUrl: values.baseUrl.trim().replace(/\/$/, ''),
             identity: values.identity.trim(),
             agentAccessKey: values.agentAccessKey,
@@ -89,9 +94,12 @@ form.addEventListener('submit', async (event) => {
         }
         finishLogin(voiceml);
         channel.close();
-    } catch (error) {
+    } catch {
         channel?.close();
-        errorElement.textContent = error.message;
+        clearPasswordFields();
+        values.apiKey = '';
+        values.agentAccessKey = '';
+        errorElement.textContent = LOGIN_ERROR_MESSAGE;
         submit.disabled = false;
         submit.textContent = 'Connect';
     }

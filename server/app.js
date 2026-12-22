@@ -8,7 +8,8 @@ import multer from 'multer';
 import { createAccessToken, validateAccessTokenConfig } from './access-token.js';
 import { CallControlService } from './call-control.js';
 import { ConversationStore } from './conversation-store.js';
-import { agentSipOrigin, DEFAULT_ICE_SERVERS } from './config.js';
+import { agentSipOrigin, DEFAULT_ICE_SERVERS, reloadAgents } from './config.js';
+import { agentBindingHash, agentKeyFrom } from './agent-key.js';
 import { EventHub } from './event-hub.js';
 import { HttpError, requireFields, requireSid } from './http.js';
 import { MediaService, mediaResponseHeaders } from './media-service.js';
@@ -108,9 +109,8 @@ function verifyAgentLogin(config, { accountSid, identity, agentAccessKey }) {
     return agent;
 }
 
-function requireAgentSession(config, session) {
-    const agent = agentFor(config, session.identity);
-    const unchanged = agent.accountSid.toLowerCase() === session.accountSid?.toLowerCase()
+function agentMatchesSession(agent, session) {
+    return Boolean(agent) && agent.accountSid.toLowerCase() === session.accountSid?.toLowerCase()
         && agent.signingKeySid.toLowerCase() === session.signingKeySid?.toLowerCase()
         && agent.signingKeySecret === session.signingKeySecret
         && agent.outgoingApplicationSid.toLowerCase() === session.outgoingApplicationSid?.toLowerCase()
@@ -119,7 +119,24 @@ function requireAgentSession(config, session) {
         // edge needs a fresh sign-in rather than a token for the old Device.
         && (agent.sipDomain || null) === (session.sipDomain || null)
         && (agent.sipServer || null) === (session.sipServer || null);
-    if (!unchanged) {
+}
+
+function requireAgentSession(config, session) {
+    const agent = agentFor(config, session.identity);
+    if (!agentMatchesSession(agent, session)) {
+        throw new HttpError(403, 'VoiceML agent configuration changed; sign in again', { code: 'AGENT_CONFIGURATION_CHANGED' });
+    }
+}
+
+function requireAgentRoute(config, session) {
+    if (!session.callbackRoute) {
+        requireAgentSession(config, session);
+        return;
+    }
+    const agent = agentFor(config, session.identity);
+    const matches = agent.accountSid.toLowerCase() === session.accountSid?.toLowerCase()
+        && (!session.bindingHash || session.bindingHash === agentBindingHash({ ...agent, apiKey: session.apiKey }));
+    if (!matches) {
         throw new HttpError(403, 'VoiceML agent configuration changed; sign in again', { code: 'AGENT_CONFIGURATION_CHANGED' });
     }
 }
@@ -380,6 +397,7 @@ export function createApp({
             rtcMessageRouter: app.locals.rtcMessageRouter,
             channelAddressIdentifier: config.sfdcMessaging.channelAddressIdentifier,
             allowedAccountSid: config.sfdcMessaging.allowedAccountSid,
+            sessionValidator: (session) => requireAgentRoute(config, session),
             publicBaseUrl: config.publicBaseUrl,
             routingOwner: config.sfdcMessaging.routingOwner,
             autoCreateAgentWork: config.sfdcMessaging.autoCreateAgentWork,
@@ -463,7 +481,50 @@ export function createApp({
         }
         return merged;
     };
-    const csp = contentSecurityPolicy(config);
+    let csp = contentSecurityPolicy(config);
+    let agentsSnapshot = JSON.stringify([...(config.voicemlAgents || [])]);
+    // File-backed agent configuration can change while the connector is live.
+    // Parse a complete new snapshot first; if it is invalid, the request fails
+    // closed instead of continuing with credentials that may have been revoked.
+    const reloadAgentConfiguration = async () => {
+        if (!config.voicemlAgentsFile) {
+            return;
+        }
+        if (typeof config.reloadAgents === 'function') {
+            config.reloadAgents();
+        } else {
+            reloadAgents(config);
+        }
+        const nextSnapshot = JSON.stringify([...(config.voicemlAgents || [])]);
+        csp = contentSecurityPolicy(config);
+        if (nextSnapshot === agentsSnapshot) {
+            return;
+        }
+        agentsSnapshot = nextSnapshot;
+        const revoked = new Set();
+        for (const session of await sessionStore.liveSessions()) {
+            if (!agentMatchesSession(config.voicemlAgents.get(session.identity), session)) {
+                revoked.add(session.agentKey || agentKeyFrom(session.accountSid, session.identity));
+            }
+        }
+        // Routes outlive browser sessions. Check their sealed binding too, so
+        // removing an agent with no open tab still revokes its callback URL.
+        for (const row of await state.all('SELECT agent_key, account_sid, identity, value FROM callback_routes')) {
+            const value = state.open(row.value);
+            const agent = config.voicemlAgents.get(row.identity);
+            const matches = agent
+                && agent.accountSid.toLowerCase() === row.account_sid?.toLowerCase()
+                && (!value.bindingHash || value.bindingHash === agentBindingHash({ ...agent, apiKey: value.apiKey }));
+            if (!matches) {
+                revoked.add(row.agent_key);
+            }
+        }
+        for (const agentKey of revoked) {
+            if (agentKey) {
+                await sessionStore.destroyAgent(agentKey);
+            }
+        }
+    };
     app.locals.eventHub = eventHub;
     app.locals.conversationStore = conversationStore;
     app.locals.state = state;
@@ -481,13 +542,20 @@ export function createApp({
         publicBaseUrl: config.publicBaseUrl,
         recordingLinkSecret: config.recordingLinkSecret,
         recordingLinkTtlSeconds: config.recordingLinkTtlSeconds,
+        enabled: scrtScoped,
     });
     app.locals.recordingSync = recordingSync;
     if (Boolean(config.scvOrgId) || (config.scvAllowedOrgIds?.size || 0) > 0 || config.scvAllowInsecureDev === true) {
         recordingSync.kick();
     }
 
-    app.use((req, res, next) => {
+    app.use(async (req, res, next) => {
+        try {
+            await reloadAgentConfiguration();
+        } catch (error) {
+            next(new HttpError(503, 'Agent configuration could not be reloaded', { code: 'AGENT_CONFIG_INVALID', cause: error }));
+            return;
+        }
         res.set({
             'Content-Security-Policy': csp,
             'Cross-Origin-Resource-Policy': 'cross-origin',
@@ -495,6 +563,9 @@ export function createApp({
             'X-Content-Type-Options': 'nosniff',
             'Permissions-Policy': 'microphone=(self)',
         });
+        if (req.secure) {
+            res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+        }
         next();
     });
     app.use(compression());
@@ -533,6 +604,22 @@ export function createApp({
         }
         req.voicemlSessionToken = match[1];
         req.voicemlSession = await sessionStore.get(req.voicemlSessionToken, req.get('x-csrf-token'));
+        await reloadAgentConfiguration();
+        try {
+            requireAgentSession(config, req.voicemlSession);
+        } catch (error) {
+            // Revocation is immediate, including for an already open Device.
+            await app.locals.rtcMessageRouter?.close(req.voicemlSession);
+            await eventHub.closeSession(req.voicemlSession);
+            await app.locals.sfdcMessageBridge?.forget(req.voicemlSessionToken, req.voicemlSession);
+            await sessionStore.destroyAgent(req.voicemlSession.agentKey || agentKeyFrom(req.voicemlSession.accountSid, req.voicemlSession.identity));
+            if (req.path === '/api/session/logout') {
+                req.agentRevoked = true;
+                next();
+                return;
+            }
+            throw error;
+        }
         // The session counts as active, and may be the one a waiting reply needs.
         await app.locals.sfdcMessageBridge?.remember(req.voicemlSessionToken, req.voicemlSession);
         next();
@@ -546,13 +633,12 @@ export function createApp({
         res.set('Cache-Control', 'no-store');
         requireFields(req.body, [
             'accountSid',
-            'apiKey',
             'baseUrl',
             'identity',
             'agentAccessKey',
         ]);
         requireSid(req.body.accountSid, 'AC');
-        if (typeof req.body.apiKey !== 'string' || req.body.apiKey.length > 512) {
+        if (req.body.apiKey !== undefined && (typeof req.body.apiKey !== 'string' || req.body.apiKey.length > 512)) {
             throw new HttpError(400, 'VoiceML API key is invalid', { code: 'INVALID_API_KEY' });
         }
         if (typeof req.body.agentAccessKey !== 'string' || req.body.agentAccessKey.length > 512) {
@@ -570,9 +656,16 @@ export function createApp({
             throw new HttpError(503, 'Too many agent sessions are active; try again soon', { code: 'SESSION_CAPACITY' });
         }
         const agent = verifyAgentLogin(config, req.body);
+        // A deployment may keep the tenant REST credential entirely on the
+        // server. A browser-supplied key remains supported for existing clients,
+        // but can never override the configured server-side credential.
+        const apiKey = agent.apiKey || req.body.apiKey;
+        if (typeof apiKey !== 'string' || !apiKey.trim() || apiKey.length > 512) {
+            throw new HttpError(400, 'VoiceML API key is required', { code: 'INVALID_API_KEY' });
+        }
         const session = {
             accountSid: req.body.accountSid,
-            apiKey: req.body.apiKey,
+            apiKey,
             baseUrl: voicemlClient.validateBaseUrl(req.body.baseUrl),
             identity: req.body.identity,
             signingKeySid: agent.signingKeySid,
@@ -640,6 +733,10 @@ export function createApp({
     }));
 
     app.post('/api/session/logout', authenticate, route(async (req, res) => {
+        if (req.agentRevoked) {
+            res.json({ success: true });
+            return;
+        }
         await app.locals.rtcMessageRouter?.close(req.voicemlSession);
         await eventHub.closeSession(req.voicemlSession);
         // Queued forwarding outlives the session: a customer's message still
@@ -651,11 +748,25 @@ export function createApp({
 
     app.get('/api/public/events/:streamId', route(async (req, res) => {
         const session = await sessionStore.getByEventStream(req.params.streamId);
+        await reloadAgentConfiguration();
+        try {
+            requireAgentSession(config, session);
+        } catch (error) {
+            await eventHub.closeSession(session);
+            await sessionStore.destroyAgent(session.agentKey || agentKeyFrom(session.accountSid, session.identity));
+            throw error;
+        }
         await eventHub.register(session, res, async () => {
+            let current = null;
             try {
-                await sessionStore.getByEventStream(req.params.streamId);
+                await reloadAgentConfiguration();
+                current = await sessionStore.getByEventStream(req.params.streamId);
+                requireAgentSession(config, current);
                 return true;
             } catch {
+                if (current) {
+                    await sessionStore.destroyAgent(current.agentKey || agentKeyFrom(current.accountSid, current.identity)).catch(() => {});
+                }
                 return false;
             }
         }, { lastEventId: req.get('last-event-id') });
@@ -663,6 +774,12 @@ export function createApp({
 
     app.post('/api/public/voiceml/events/:webhookId', express.urlencoded({ extended: false, limit: '64kb' }), route(async (req, res) => {
         const session = await sessionStore.getByWebhookId(req.params.webhookId);
+        try {
+            requireAgentRoute(config, session);
+        } catch (error) {
+            await sessionStore.destroyAgent(session.agentKey || agentKeyFrom(session.accountSid, session.identity));
+            throw error;
+        }
         verifyVoiceMLSignature({
             apiKey: session.apiKey,
             url: `${config.publicBaseUrl}${req.originalUrl}`,
@@ -718,6 +835,12 @@ export function createApp({
         const streamKey = streamKeyFor(req.voicemlSession);
         const sid = `RT${createHash('sha256').update(`${message.from}|${message.id}`).digest('hex').slice(0, 32)}`;
         const sender = typeof message.sender === 'string' && message.sender ? message.sender : message.from;
+        // The browser may identify the RTC peer, but an arbitrary sender claim
+        // must not become a Salesforce end-user identity. E.164 and the SDK's
+        // own SIP peer address are the accepted forms.
+        if (!/^\+[1-9]\d{7,14}$/.test(sender) && sender !== message.from) {
+            throw new HttpError(400, 'RTC text sender is invalid', { code: 'INVALID_RTC_SENDER' });
+        }
         const channelAddress = config.sfdcMessaging?.channelAddressIdentifier || req.voicemlSession.identity;
         const timestamp = Number.isFinite(Date.parse(message.sentAt)) ? new Date(message.sentAt).toISOString() : new Date().toISOString();
         const event = {
@@ -1196,9 +1319,12 @@ export function createApp({
             res.status(404).json({ message: 'Media URL is missing', code: 'MEDIA_NOT_FOUND' });
             return;
         }
+        const listener = new AbortController();
+        res.on('close', () => listener.abort());
+        const transfer = { signal: listener.signal };
         const upstream = grant.kind === 'remote'
-            ? await voicemlClient.fetchMedia(grant, grant.sourceUrl, req.get('range'))
-            : await voicemlClient.getRecordingAudio(grant, grant.recordingSid, req.get('range'));
+            ? await voicemlClient.fetchMedia(grant, grant.sourceUrl, req.get('range'), transfer)
+            : await voicemlClient.getRecordingAudio(grant, grant.recordingSid, req.get('range'), transfer);
         res.status(upstream.status);
         for (const header of ['content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified']) {
             const value = upstream.headers.get(header);

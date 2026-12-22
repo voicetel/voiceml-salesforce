@@ -107,6 +107,16 @@ describe('connector access control', () => {
         expect(JSON.stringify(created)).not.toContain(agentCredentials().signingKeySecret);
     });
 
+    it('uses a server-managed REST key when the browser omits it', async () => {
+        const agent = { ...agentCredentials(), apiKey: 'server-managed-rest-key' };
+        await start({ voicemlAgents: new Map([['agent1', agent]]) });
+        const response = await signIn(ACCOUNT_SID, { apiKey: undefined });
+        expect(response.status).toBe(201);
+        const created = await response.json();
+        expect((await sessionStore.getByToken(created.sessionToken)).apiKey).toBe('server-managed-rest-key');
+        expect(JSON.stringify(created)).not.toContain('server-managed-rest-key');
+    });
+
     it('does not let one agent’s raw access key authenticate another identity', async () => {
         const second = {
             ...agentCredentials(),
@@ -129,6 +139,23 @@ describe('connector access control', () => {
         const response = await authenticated('/api/voiceml/token', { method: 'POST', body: '{}' });
         expect(response.status).toBe(403);
         expect((await response.json()).code).toBe('IDENTITY_NOT_ALLOWED');
+    });
+
+    it('reloads a removed agent from its file and revokes the existing session and route', async () => {
+        const directory = await mkdtemp(path.join(tmpdir(), 'voiceml-agent-reload-'));
+        const file = path.join(directory, 'agents.json');
+        const agent = agentCredentials();
+        await writeFile(file, JSON.stringify({ agent1: agent }));
+        try {
+            await start({ voicemlAgentsFile: file, voicemlAgents: new Map([['agent1', agent]]) });
+            expect((await authenticated('/api/session')).status).toBe(200);
+            await writeFile(file, '{}');
+            expect((await authenticated('/api/session')).status).toBe(401);
+            expect(await sessionStore.getByToken(session.sessionToken)).toBeNull();
+            expect(await state.get('SELECT agent_key FROM callback_routes')).toBeUndefined();
+        } finally {
+            await rm(directory, { recursive: true, force: true });
+        }
     });
 
     it('requires a new login after agent credentials are rotated', async () => {

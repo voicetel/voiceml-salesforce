@@ -149,11 +149,12 @@ describe('browser login handoff', () => {
         const { form, submit, error, details, window } = await loadLogin({ standalone: true });
         await form.submit({ preventDefault: vi.fn() });
         expect(window.location.assign).not.toHaveBeenCalled();
-        expect(error.textContent).toBe('registration refused');
+        expect(error.textContent).toBe('Unable to connect. Check your details and try again.');
         expect(submit.disabled).toBe(false);
         expect(submit.textContent).toBe('Connect');
         expect(details.hidden).toBe(true);
-        expect(form.elements.apiKey.value).toBe(credentials.apiKey);
+        expect(form.elements.apiKey.value).toBe('');
+        expect(form.elements.agentAccessKey.value).toBe('');
     });
 
     it('waits for the matching iframe acknowledgement before reporting success', async () => {
@@ -184,11 +185,12 @@ describe('browser login handoff', () => {
         const channel = FakeBroadcastChannel.instances[0];
         channel.emit({ type: 'LOGIN_RESULT', requestId: 'request-1', success: false, error: 'busy' });
         await submitting;
-        expect(error.textContent).toBe('busy');
+        expect(error.textContent).toBe('Unable to connect. Check your details and try again.');
         expect(submit.disabled).toBe(false);
         expect(submit.textContent).toBe('Connect');
         expect(details.hidden).toBe(true);
-        expect(form.elements.apiKey.value).toBe(credentials.apiKey);
+        expect(form.elements.apiKey.value).toBe('');
+        expect(form.elements.agentAccessKey.value).toBe('');
         expect(channel.close).toHaveBeenCalledOnce();
     });
 });

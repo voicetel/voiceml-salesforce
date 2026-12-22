@@ -117,7 +117,7 @@ describe('Salesforce Pub/Sub client', () => {
             logger,
             reconnectDelayMs: 1,
         });
-        await pubsub.start(() => {});
+        await pubsub.start((_event, settle) => settle());
         const first = client.subscriptions[0];
         first.emit('data', batch([[41, reply('a')], [42, reply('b')]], 5));
         await settle();

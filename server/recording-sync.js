@@ -34,6 +34,7 @@ export class RecordingSync {
         retryBaseDelayMs = 5000,
         retryMaxDelayMs = 15 * 60 * 1000,
         maxAttempts = MAX_ATTEMPTS,
+        enabled = true,
     }) {
         if (!state || !scvClient) {
             throw new Error('RecordingSync needs the state database and SCRT client');
@@ -49,6 +50,7 @@ export class RecordingSync {
         this.retryBaseDelayMs = retryBaseDelayMs;
         this.retryMaxDelayMs = retryMaxDelayMs;
         this.maxAttempts = maxAttempts;
+        this.enabled = enabled;
         this.stopped = false;
     }
 
@@ -167,7 +169,7 @@ export class RecordingSync {
             await this.state.run(
                 `INSERT INTO recording_jobs
                     (recording_sid, agent_key, call_sid, voice_call_id, tenant, duration, recorded_at, synced, attempts, next_at, created_at, expires_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
                 event.recordingSid,
                 session.agentKey,
                 event.providerCallId,
@@ -186,7 +188,7 @@ export class RecordingSync {
     // Writes every recording that is due. Calls are serialized within this
     // process, so a newer recording is written after an older in-flight one.
     kick() {
-        if (this.stopped) {
+        if (this.stopped || !this.enabled) {
             return Promise.resolve();
         }
         this.#running ||= this.state.detached(() => this.#drain())
@@ -225,7 +227,7 @@ export class RecordingSync {
             const row = await this.state.get(
                 `SELECT * FROM recording_jobs
                  WHERE synced = 0 AND voice_call_id IS NOT NULL AND next_at <= ? AND expires_at > ?
-                 ORDER BY recorded_at, created_at LIMIT 1`,
+                 ORDER BY recorded_at, created_at, rowid LIMIT 1`,
                 this.now(),
                 this.now(),
             );
@@ -269,7 +271,7 @@ export class RecordingSync {
         const latest = await this.state.get(
             `SELECT recording_sid FROM recording_jobs
              WHERE agent_key = ? AND call_sid = ? AND synced != ?
-             ORDER BY recorded_at DESC, created_at DESC LIMIT 1`,
+             ORDER BY recorded_at DESC, created_at DESC, rowid DESC LIMIT 1`,
             row.agent_key,
             row.call_sid,
             SUPERSEDED,

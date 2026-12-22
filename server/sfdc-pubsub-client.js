@@ -6,18 +6,23 @@ import avro from 'avro-js';
 import { normalizeSfdcEvent } from './sfdc-event-parser.js';
 
 const PROTO_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pubsub_api.proto');
+// ReplayPreset.EARLIEST: retry safely when there is no earlier cursor to resume from.
+const REPLAY_EARLIEST = 1;
 // ReplayPreset.CUSTOM: resume just after a stored replay id.
 const REPLAY_CUSTOM = 2;
 // gRPC status codes.
 const INVALID_ARGUMENT = 3;
 const UNAUTHENTICATED = 16;
 
+function compareReplay(left, right) {
+    return Buffer.compare(Buffer.from(left), Buffer.from(right));
+}
+
 // True when an error refuses the replay id the stream resumed from.
 // Salesforce documents this as INVALID_ARGUMENT with a trailer error code
 // such as sfdc.platform.eventbus.grpc.subscription.fetch.replayid.corrupted,
-// for a corrupted id or one outside the retention window, and instructs
-// clients to resubscribe with LATEST. Any INVALID_ARGUMENT raised on a
-// resumed stream before it delivered anything is treated the same way.
+// for a corrupted id or one outside the retention window. Require replay-specific
+// evidence so an unrelated INVALID_ARGUMENT cannot erase a valid cursor.
 export function isReplayRefusal(error, { resumed = false, received = false } = {}) {
     if (!resumed || received || !error) {
         return false;
@@ -31,15 +36,14 @@ export function isReplayRefusal(error, { resumed = false, received = false } = {
         // Metadata is best-effort evidence only.
     }
     const text = `${error.details || ''} ${error.message || ''} ${metadata.join(' ')}`;
-    if (/replay/i.test(text)) {
-        return true;
+    const replayRefusal = /replay(?:[-_ ]?id|[-_ ]+(?:position|cursor))(?:\b|\.)/i.test(text);
+    if (!replayRefusal) {
+        return false;
     }
-    return error.code === INVALID_ARGUMENT;
+    // Accept replay-specific errors without a numeric code for lightweight clients,
+    // but never treat an arbitrary INVALID_ARGUMENT as a replay refusal.
+    return error.code === INVALID_ARGUMENT || error.code == null;
 }
-// Events handed to the handler but not yet settled. Past this, the oldest is
-// treated as settled so a stuck event cannot pin the committed position forever.
-const MAX_UNSETTLED = 10000;
-
 // gRPC calls this for every RPC attempt, so a long-lived client always presents
 // a current token instead of the one captured when it was created.
 export function createMetadataGenerator(oauth, instanceUrl, orgId) {
@@ -89,11 +93,15 @@ export class SfdcPubSubClient {
         this.streamFresh = true;
         this.streamResumed = false;
         this.streamReceived = false;
+        this.replayFromEarliest = false;
         // Replay ids handed to the handler, oldest first. The committed position
         // only moves past an event once it and everything before it settled.
         this.replayStore = replayStore;
         this.unsettled = [];
         this.committedReplayId = null;
+        this.commitInFlight = null;
+        this.replayClearing = null;
+        this.cursorRevision = 0;
     }
 
     // `onEvent(event, settle)` receives each event and calls `settle()` once the
@@ -121,6 +129,7 @@ export class SfdcPubSubClient {
                 if (stored) {
                     this.lastReplayId = stored;
                     this.committedReplayId = stored;
+                    this.replayFromEarliest = false;
                 }
             } catch (error) {
                 this.logger.error(`Salesforce Pub/Sub replay position could not be read; starting at the latest event: ${error.message}`);
@@ -182,9 +191,11 @@ export class SfdcPubSubClient {
         if (this.streamFresh) {
             this.streamFresh = false;
             request.topicName = this.topicName;
-            this.streamResumed = Boolean(this.lastReplayId);
+            this.streamResumed = Boolean(this.lastReplayId) && !this.replayFromEarliest;
             this.streamReceived = false;
-            if (this.lastReplayId) {
+            if (this.replayFromEarliest) {
+                request.replayPreset = REPLAY_EARLIEST;
+            } else if (this.lastReplayId) {
                 request.replayPreset = REPLAY_CUSTOM;
                 request.replayId = this.lastReplayId;
             }
@@ -193,46 +204,54 @@ export class SfdcPubSubClient {
     }
 
     async #subscribe() {
-        if (this.stopped) {
+        if (this.stopped || this.replayClearing) {
             return;
         }
         try {
             if (!this.client) {
                 this.client = await this.#createClient();
             }
+            if (this.stopped || this.replayClearing) {
+                return;
+            }
             if (!this.schema) {
                 this.schema = await this.#schema(this.client);
             }
+            if (this.stopped || this.replayClearing) {
+                return;
+            }
             const subscription = this.client.Subscribe();
+            if (this.stopped || this.replayClearing) {
+                subscription.end?.();
+                return;
+            }
             this.subscription = subscription;
             // error, end and close can all fire for one stream; act only once.
-            const ended = (message) => {
-                if (this.subscription !== subscription) {
-                    return;
-                }
-                this.subscription = null;
-                this.streamFresh = true;
-                this.#scheduleReconnect(message);
-            };
+            const ended = (message) => this.#endSubscription(subscription, message);
+            // A stream can deliver another batch while the previous handler is
+            // still pending. Serialize batches so their replay ids and settlement
+            // callbacks retain their wire order.
+            let dataQueue = Promise.resolve();
             subscription.on('data', (data) => {
-                this.#onData(subscription, data).catch((error) => ended(`Salesforce Pub/Sub stream failed: ${error.message}`));
+                // Record receipt at the gRPC boundary, not after queued handlers run,
+                // so a data/error pair cannot be misclassified as a pre-delivery error.
+                if (this.subscription === subscription && data.events?.length > 0) {
+                    this.streamReceived = true;
+                }
+                dataQueue = dataQueue
+                    .then(() => this.#onData(subscription, data))
+                    .catch((error) => ended(`Salesforce Pub/Sub stream failed: ${error?.message || error}`));
             });
             subscription.on('error', (error) => {
                 if (error?.code === UNAUTHENTICATED) {
                     this.oauth.invalidate?.();
                 }
                 // A stored position Salesforce no longer retains is refused before any
-                // event arrives. Resubscribing with it would fail forever, so it is
-                // forgotten on disk as well as in memory (Salesforce's documented
-                // recovery: resubscribe at LATEST).
+                // event arrives. Clear it only after the old commit has finished, and
+                // do not reconnect until the clear has completed.
                 if (this.subscription === subscription && isReplayRefusal(error, { resumed: this.streamResumed, received: this.streamReceived })) {
-                    this.logger.error(`Salesforce Pub/Sub refused the stored replay position; events since it may be lost. Resuming at the latest event: ${error.message}`);
-                    this.lastReplayId = null;
-                    this.committedReplayId = null;
-                    const store = this.replayStore;
-                    if (store && typeof store.clear === 'function') {
-                        store.clear().catch((clearError) => this.logger.error(`Salesforce Pub/Sub replay position could not be cleared: ${clearError.message}`));
-                    }
+                    this.#handleReplayRefusal(subscription, error);
+                    return;
                 }
                 ended(`Salesforce Pub/Sub error: ${error.message}`);
             });
@@ -248,7 +267,7 @@ export class SfdcPubSubClient {
     }
 
     #scheduleReconnect(message) {
-        if (this.stopped || this.reconnectTimer) {
+        if (this.stopped || this.replayClearing || this.reconnectTimer) {
             return;
         }
         const delay = Math.min(this.maxReconnectDelayMs, this.reconnectDelayMs * 2 ** this.reconnectAttempt);
@@ -268,13 +287,14 @@ export class SfdcPubSubClient {
         const events = data.events || [];
         if (events.length > 0) {
             this.streamReceived = true;
-            // Retained so a reconnect in this process resumes after the last
-            // received event; a restart resumes after the last settled one.
-            this.lastReplayId = events[events.length - 1].replayId;
         }
+        let failure = null;
         try {
             for (const event of events) {
-                const settle = this.#track(event.replayId);
+                if (this.stopped || this.subscription !== subscription) {
+                    return;
+                }
+                const { entry, settle } = this.#track(event.replayId, subscription);
                 try {
                     const replayId = event.replayId.readBigUInt64BE().toString();
                     // Decoding yields the CloudEvent envelope. The event itself is its
@@ -283,12 +303,40 @@ export class SfdcPubSubClient {
                     const envelope = this.schema.type.fromBuffer(event.event.payload);
                     const payload = envelope?.Payload ?? envelope?.payload ?? envelope;
                     await this.onEvent(normalizeSfdcEvent({ replayId, payload }), settle);
+                    entry.handling = false;
+                    if (entry.failed) {
+                        failure ??= entry.error;
+                    } else {
+                        // The receive cursor moves only after successful handler
+                        // processing. The durable cursor still waits for settle and
+                        // a successful replay-store commit.
+                        if (!failure && entry.active && this.subscription === subscription
+                            && (!this.lastReplayId || compareReplay(event.replayId, this.lastReplayId) > 0)) {
+                            this.lastReplayId = event.replayId;
+                        }
+                        if (entry.settleRequested && entry.active) {
+                            // A handler can acknowledge just before it returns. Do not
+                            // commit that acknowledgement until the handler has also
+                            // completed successfully; otherwise a throw would be acked.
+                            entry.settleRequested = false;
+                            this.#ack(entry);
+                        }
+                    }
                 } catch (error) {
-                    // One bad event must not abandon the rest of its batch. It will
-                    // not decode any better on a replay, so it counts as settled.
-                    this.logger.error(`Salesforce Pub/Sub event failed: ${error.message}`);
-                    settle();
+                    entry.handling = false;
+                    this.logger.error(`Salesforce Pub/Sub event failed: ${error?.message || error}`);
+                    this.#fail(entry, error);
+                    failure ??= entry.error;
                 }
+                if (this.stopped || this.subscription !== subscription) {
+                    return;
+                }
+            }
+            if (failure) {
+                // Keep processing the rest of this batch for compatibility, but do
+                // not acknowledge the failed event. Ending the stream makes Salesforce
+                // replay it from the last committed position.
+                throw failure;
             }
         } finally {
             this.#topUp(subscription, data);
@@ -296,37 +344,301 @@ export class SfdcPubSubClient {
     }
 
     // Registers an event as in flight and returns its idempotent settle callback.
-    #track(replayId) {
-        const entry = { replayId, settled: false };
+    // The first callback outcome wins. An acknowledgement made while the handler is
+    // running is held until that handler returns successfully; a later error can
+    // therefore roll it back instead of committing a failed event.
+    #track(replayId, subscription) {
+        const entry = {
+            replayId,
+            subscription,
+            legacyFireAndForget: typeof this.onEvent === 'function' && this.onEvent.length === 0,
+            settled: false,
+            failed: false,
+            active: true,
+            handling: true,
+            settleRequested: false,
+            error: null,
+        };
         this.unsettled.push(entry);
-        while (this.unsettled.length > MAX_UNSETTLED) {
-            const oldest = this.unsettled[0];
-            if (!oldest.settled) {
-                this.logger.error('Salesforce Pub/Sub: too many events unsettled; advancing the replay position past the oldest');
-                oldest.settled = true;
+        let outcome = null;
+        const settle = (error = null) => {
+            if (outcome || !entry.active || entry.settled || entry.failed) {
+                return;
             }
-            this.#commit();
-        }
-        return () => {
-            if (!entry.settled) {
-                entry.settled = true;
-                this.#commit();
+            if (error) {
+                outcome = 'nack';
+                this.#fail(entry, error);
+                this.#endSubscription(entry.subscription, `Salesforce Pub/Sub event failed: ${entry.error.message}`);
+                return;
+            }
+            outcome = 'ack';
+            if (entry.handling) {
+                entry.settleRequested = true;
+            } else {
+                this.#ack(entry);
             }
         };
+        // Also accept an explicit nack without changing the existing callback API.
+        settle.nack = (error = new Error('Salesforce Pub/Sub event was nacked')) => settle(error);
+        return { entry, settle };
+    }
+
+    #ack(entry) {
+        if (!entry.active || entry.failed || entry.settled) {
+            return;
+        }
+        entry.settled = true;
+        entry.active = false;
+        entry.settleRequested = false;
+        this.#commit();
+    }
+
+    #fail(entry, error) {
+        if (entry.settled || entry.failed) {
+            return;
+        }
+        entry.failed = true;
+        entry.active = false;
+        entry.settleRequested = false;
+        entry.error = error instanceof Error ? error : new Error(String(error));
+        // A failed event must be retried rather than skipped by a reconnect.
+        if (this.subscription === entry.subscription) {
+            this.#rollbackCursor();
+        }
+    }
+
+    #rollbackCursor() {
+        this.lastReplayId = this.committedReplayId;
+        // LATEST would skip an event received before any cursor was committed.
+        // EARLIEST is the safe retry when there is no earlier position to resume from.
+        this.replayFromEarliest = this.committedReplayId == null;
+    }
+
+    #endSubscription(subscription, message) {
+        if (this.subscription !== subscription) {
+            return;
+        }
+        this.subscription = null;
+        this.streamFresh = true;
+        this.#invalidateUnsettled();
+        this.#scheduleReconnect(message);
+    }
+
+    // A stream error invalidates every callback in the uncommitted tail. Settled
+    // prefixes may finish their replay-store write, but late callbacks can never
+    // move the cursor after a reconnect has started another attempt.
+    #invalidateUnsettled() {
+        const first = this.unsettled.findIndex((entry) => !entry.settled);
+        if (first === -1) {
+            // If a durable write is still in flight, do not resume from an event
+            // whose commit has not completed yet.
+            if (this.replayStore && this.commitInFlight) {
+                this.#rollbackCursor();
+            }
+            return;
+        }
+        const discarded = this.unsettled.splice(first);
+        for (const entry of discarded) {
+            entry.active = false;
+            entry.settleRequested = false;
+        }
+        // Returning from a handler is not settlement: its callback may still be
+        // pending. Retry every such entry from the committed position (or EARLIEST
+        // when none exists). The sole compatibility exception is the legacy
+        // zero-argument, stateless handler, which cannot declare a settle callback;
+        // retain its existing in-process receive-cursor resume behavior.
+        const preserveReceiveCursor = !this.replayStore && discarded.every((entry) => entry.legacyFireAndForget);
+        if (!preserveReceiveCursor) {
+            this.#rollbackCursor();
+        }
+        if (!this.commitInFlight) {
+            this.#commit();
+        }
+    }
+
+    #clearReplayPosition({ fromEarliest = false } = {}) {
+        // Invalidate callbacks and any write that may complete afterwards.
+        this.cursorRevision += 1;
+        this.lastReplayId = null;
+        this.committedReplayId = null;
+        this.replayFromEarliest = fromEarliest;
+        for (const entry of this.unsettled) {
+            entry.active = false;
+            entry.settleRequested = false;
+        }
+        this.unsettled = [];
+    }
+
+    #handleReplayRefusal(subscription, error) {
+        if (this.subscription !== subscription) {
+            return;
+        }
+        const store = this.replayStore;
+        const hasBacklog = this.unsettled.length > 0 || Boolean(this.commitInFlight);
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+        this.subscription = null;
+        this.streamFresh = true;
+        this.logger.error(`Salesforce Pub/Sub refused the stored replay position; recovering from a safe replay position: ${error.message}`);
+        this.#clearReplayPosition({ fromEarliest: hasBacklog });
+
+        // The revision invalidates the old save's cursor update. Wait for that save
+        // and the clear before allowing another save or subscription, so clear cannot
+        // remove a newer cursor's file or temporary file.
+        let clearing;
+        clearing = Promise.resolve()
+            .then(async () => {
+                if (this.commitInFlight) {
+                    await this.commitInFlight;
+                }
+                if (store && typeof store.clear === 'function') {
+                    await store.clear();
+                }
+            })
+            .catch((clearError) => {
+                this.logger.error(`Salesforce Pub/Sub replay position could not be cleared: ${clearError?.message || clearError}`);
+                // The refused on-disk position may still exist. EARLIEST is safe for
+                // this process; a later restart can reconcile the persisted state.
+                this.#rollbackCursor();
+            })
+            .finally(() => {
+                if (this.replayClearing === clearing) {
+                    this.replayClearing = null;
+                }
+                if (!this.stopped) {
+                    this.#scheduleReconnect('Salesforce Pub/Sub replay position recovery finished; resubscribing');
+                }
+            });
+        this.replayClearing = clearing;
     }
 
     #commit() {
+        if (this.replayClearing) {
+            return this.replayClearing;
+        }
+        if (this.commitInFlight) {
+            return this.commitInFlight;
+        }
+        try {
+            return this.#commitInner();
+        } catch (error) {
+            this.#commitFailed(error, this.cursorRevision);
+            return Promise.resolve();
+        }
+    }
+
+    #commitInner() {
+        let count = 0;
         let advanced = null;
-        while (this.unsettled.length > 0 && this.unsettled[0].settled) {
-            advanced = this.unsettled.shift().replayId;
+        while (this.unsettled[count]?.settled) {
+            const replayId = this.unsettled[count].replayId;
+            // Replay ids are ordered on the wire. Taking the newest id also
+            // prevents a duplicate older delivery from moving the cursor back.
+            if (!advanced || compareReplay(replayId, advanced) > 0) {
+                advanced = replayId;
+            }
+            count += 1;
         }
         if (!advanced) {
+            return Promise.resolve();
+        }
+        if (this.committedReplayId && compareReplay(advanced, this.committedReplayId) <= 0) {
+            // The whole contiguous prefix is already covered by the committed
+            // cursor. It needs no write and must not overwrite a newer position.
+            this.unsettled.splice(0, count);
+            return Promise.resolve();
+        }
+        const entries = this.unsettled.slice(0, count);
+        if (!this.replayStore) {
+            this.unsettled.splice(0, count);
+            this.committedReplayId = advanced;
+            if (this.lastReplayId == null) {
+                this.lastReplayId = advanced;
+            }
+            this.replayFromEarliest = false;
+            return Promise.resolve();
+        }
+
+        const revision = this.cursorRevision;
+        let saved;
+        try {
+            saved = this.replayStore.save(advanced);
+        } catch (error) {
+            this.#commitFailed(error, revision);
+            return Promise.resolve();
+        }
+        if (!saved || typeof saved.then !== 'function') {
+            this.#commitSucceeded(entries, advanced, revision);
+            return Promise.resolve();
+        }
+        let operation;
+        operation = Promise.resolve(saved)
+            .then(() => this.#commitSucceeded(entries, advanced, revision))
+            .catch((error) => this.#commitFailed(error, revision))
+            .finally(() => {
+                if (this.commitInFlight === operation) {
+                    this.commitInFlight = null;
+                }
+                if (!this.stopped) {
+                    this.#commit();
+                }
+            });
+        this.commitInFlight = operation;
+        return operation;
+    }
+
+    #commitSucceeded(entries, advanced, revision) {
+        if (revision !== this.cursorRevision) {
             return;
         }
-        this.committedReplayId = advanced;
-        this.replayStore?.save(advanced)?.catch?.((error) => {
-            this.logger.error(`Salesforce Pub/Sub replay position could not be saved: ${error.message}`);
-        });
+        const shouldAdvance = !this.committedReplayId || compareReplay(advanced, this.committedReplayId) > 0;
+        if (entries.every((entry, index) => this.unsettled[index] === entry)) {
+            this.unsettled.splice(0, entries.length);
+        } else {
+            // The entries may have been invalidated by a stream ending. Never
+            // remove a newer entry that happens to occupy one of their slots.
+            this.unsettled = this.unsettled.filter((entry) => !entries.includes(entry));
+        }
+        if (shouldAdvance) {
+            this.committedReplayId = advanced;
+            // A stream error may have rolled the receive cursor back while this save
+            // was in flight. Restore a usable cursor so the next request cannot fall
+            // back to LATEST and skip the event that just committed.
+            if (this.lastReplayId == null
+                || (this.replayStore && compareReplay(this.lastReplayId, advanced) < 0)) {
+                // Also advance a rolled-back durable receive cursor; otherwise a
+                // reconnect can unnecessarily replay an already committed prefix.
+                this.lastReplayId = advanced;
+            }
+            this.replayFromEarliest = false;
+        } else if (this.lastReplayId == null && this.committedReplayId) {
+            // A stale completion must not leave an empty receive cursor that would
+            // accidentally select LATEST on the next subscription.
+            this.lastReplayId = this.committedReplayId;
+        }
+    }
+
+    #commitFailed(error, revision) {
+        if (revision !== this.cursorRevision) {
+            return;
+        }
+        const message = `Salesforce Pub/Sub replay position could not be saved: ${error?.message || error}`;
+        this.logger.error(message);
+        this.cursorRevision += 1;
+        // The processing may have succeeded, but the durable cursor did not. Drop
+        // the uncommitted tail so reconnect replays it instead of skipping ahead.
+        for (const entry of this.unsettled) {
+            entry.active = false;
+            entry.settleRequested = false;
+        }
+        this.unsettled = [];
+        this.#rollbackCursor();
+        const messageWithReconnect = `${message}; resubscribing from the retry position`;
+        if (this.subscription) {
+            this.#endSubscription(this.subscription, messageWithReconnect);
+        } else {
+            this.#scheduleReconnect(messageWithReconnect);
+        }
     }
 
     // Asks for enough events to restore the full window once a batch is handled.
@@ -344,9 +656,7 @@ export class SfdcPubSubClient {
         try {
             subscription.write(this.#requestEvent(topUp));
         } catch (error) {
-            this.subscription = null;
-            this.streamFresh = true;
-            this.#scheduleReconnect(`Salesforce Pub/Sub flow control failed: ${error.message}`);
+            this.#endSubscription(subscription, `Salesforce Pub/Sub flow control failed: ${error.message}`);
         }
     }
 
@@ -354,10 +664,19 @@ export class SfdcPubSubClient {
         this.stopped = true;
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
-        this.subscription?.end();
+        const subscription = this.subscription;
         this.subscription = null;
+        this.streamFresh = true;
+        subscription?.end();
+        this.#invalidateUnsettled();
         this.client?.close();
         this.client = null;
+        if (this.replayClearing) {
+            await this.replayClearing;
+        }
+        if (this.commitInFlight) {
+            await this.commitInFlight;
+        }
         await this.replayStore?.flush?.();
     }
 }

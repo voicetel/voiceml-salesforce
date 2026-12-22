@@ -207,7 +207,7 @@ describe('connector HTTP API', () => {
         expect(response.headers.get('content-range')).toBe('bytes 0-4/5');
         expect(response.headers.get('cache-control')).toBe('private, no-store');
         expect(await response.text()).toBe('AUDIO');
-        expect(voicemlClient.getRecordingAudio).toHaveBeenCalledWith(expect.anything(), RECORDING_SID, 'bytes=0-4');
+        expect(voicemlClient.getRecordingAudio).toHaveBeenCalledWith(expect.anything(), RECORDING_SID, 'bytes=0-4', expect.objectContaining({ signal: expect.any(AbortSignal) }));
         expect(playback.search).not.toContain(session.sessionToken);
     });
 

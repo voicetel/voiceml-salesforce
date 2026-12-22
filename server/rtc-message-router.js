@@ -18,7 +18,9 @@ export class RtcMessageRouter {
             }, this.timeoutMs);
             timer.unref?.();
             this.pending.set(commandId, { sessionKey: session.key, resolve, reject, timer });
-            this.eventHub?.deliver(session, {
+            // Only the browser session that owns the Device may receive this
+            // command; other tabs of the same agent must not send it.
+            this.eventHub?.deliverToSession(session, {
                 type: 'rtc-message-send',
                 commandId,
                 id: commandId,

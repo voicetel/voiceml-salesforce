@@ -306,6 +306,13 @@ export class SessionStore {
         const sessions = await this.state.all('SELECT key FROM sessions WHERE agent_key = ?', agentKey);
         const route = await this.state.get('SELECT stream_key FROM callback_routes WHERE agent_key = ?', agentKey);
         await this.state.transaction(async () => {
+            // Revocation also revokes Salesforce replies prepared for this
+            // agent. Inbound customer work stays durable for a later valid
+            // route, but can never send with the revoked binding.
+            for (const row of await this.state.all('SELECT job_id FROM outbound_replies WHERE agent_key = ?', agentKey)) {
+                await this.state.run('DELETE FROM jobs WHERE id = ?', row.job_id);
+            }
+            await this.state.run('DELETE FROM grants WHERE session_key = ?', agentKey);
             for (const { key: sessionKey } of sessions) {
                 await this.state.run('DELETE FROM grants WHERE session_key = ? AND revokable = 1', sessionKey);
                 await this.state.forgetSession(sessionKey);
@@ -331,7 +338,10 @@ export class SessionStore {
     // returned again while it lives, so repeatedly listing a conversation does
     // not mint a fresh grant for every attachment each time.
     async createRecordingGrant(sessionToken, session, recordingSid, callId, ttlSeconds, extra = {}) {
-        const sessionKey = key(sessionToken || '');
+        // Grants made from a durable route belong to the agent, not to the
+        // empty token of a logged-out browser. This lets agent revocation
+        // revoke those grants as well as tab-scoped grants.
+        const sessionKey = sessionToken ? key(sessionToken) : (session.callbackRoute || session.agentKey ? session.agentKey : key(''));
         const reuseKey = extra.reuseKey ? `${sessionKey}:${extra.reuseKey}` : null;
         const time = this.now();
         const expiresAt = time + ttlSeconds * 1000;

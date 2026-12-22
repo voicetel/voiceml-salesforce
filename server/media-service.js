@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { HttpError } from './http.js';
 import { createRecordingLink } from './recording-links.js';
@@ -242,22 +242,26 @@ export class MediaService {
         };
     }
 
-    // Deletes upload files older than the retention period. Their links died with
-    // the grants that signed them, so nothing can still be serving them.
+    // Deletes tracked upload files older than the retention period. Directory
+    // contents are never deletion candidates: an unrelated old file must not
+    // be removed merely because it happens to share the upload directory.
     async sweepExpired({ retentionSeconds, now = this.now } = {}) {
         if (!(retentionSeconds > 0)) {
             return 0;
         }
         const cutoff = now() - retentionSeconds * 1000;
-        let entries;
+        let uploads;
         try {
-            entries = await readdir(this.directory);
+            uploads = await this.state.all('SELECT file_path FROM uploads');
         } catch {
             return 0;
         }
         let removed = 0;
-        for (const name of entries) {
-            const filePath = path.join(this.directory, name);
+        for (const upload of uploads) {
+            const filePath = upload.file_path;
+            if (!filePath || !this.#contains(filePath)) {
+                continue;
+            }
             try {
                 const info = await stat(filePath);
                 if (!info.isFile() || info.mtimeMs >= cutoff) {

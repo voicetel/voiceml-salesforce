@@ -179,7 +179,12 @@ describe('Salesforce messaging bridge: inbound forwarding and receipts', () => {
         // jobs were keyed to the agent was.
         await slow.accept(h.session, text());
         await settle();
-        await h.sessionStore.destroy(h.session.sessionToken);
+        const live = await h.sessionStore.getByToken(h.session.sessionToken);
+        // Expire the durable route without revoking the agent's work. The job
+        // must remain visible for operator replay, not be silently sent or
+        // discarded while no credential can fetch its media.
+        await h.sessionStore.destroy(live.sessionToken);
+        await h.state.run('DELETE FROM callback_routes WHERE agent_key = ?', live.agentKey);
         h.clock.offset += 61000;
         slow.kick();
         expect(await slow.idle()).toBe(0);

@@ -480,6 +480,7 @@ export class StateDatabase {
                 const threadKey = createHash('sha256').update(streamKey).digest('hex');
                 counts.threads += (await this.run('DELETE FROM threads WHERE stream_key = ?', threadKey)).changes;
                 counts.pendingStatuses += (await this.run('DELETE FROM pending_statuses WHERE stream_key = ?', threadKey)).changes;
+                await this.run('DELETE FROM rtc_messages WHERE stream_key = ?', threadKey);
             }
             counts.callbackRoutes = (await this.run('DELETE FROM callback_routes WHERE expires_at <= ?', now)).changes;
             if (threadRetentionMs > 0) {

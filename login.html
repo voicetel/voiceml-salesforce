@@ -10,13 +10,14 @@
         <main class="login-shell">
             <img src="/voiceml.svg" alt="VoiceML" class="brand" />
             <h1>Connect your VoiceML account</h1>
-            <p class="hint">These credentials create only this browser tab’s expiring server session. RTC signing secrets stay in server configuration and are never sent to the browser or saved in browser storage.</p>
+            <p class="hint">These credentials create only this browser tab’s expiring server session. RTC signing secrets and server-managed REST API keys stay in server configuration and are never sent to the browser or saved in browser storage.</p>
             <form id="login-form">
                 <fieldset>
                     <legend>VoiceML REST API</legend>
                     <label>Account SID<input name="accountSid" required pattern="AC[0-9a-fA-F]{32}" autocomplete="off" /></label>
-                    <label>REST API key<input name="apiKey" type="password" required autocomplete="off" /></label>
+                    <label>REST API key (optional)<input name="apiKey" type="password" autocomplete="off" aria-describedby="rest-api-key-hint" /></label>
                     <label>API base URL<input name="baseUrl" type="url" value="https://voiceml.voicetel.com" required /></label>
+                    <p id="rest-api-key-hint" class="hint">Leave blank if the server manages the REST API key for this agent.</p>
                 </fieldset>
                 <fieldset>
                     <legend>Official VoiceML RTC SDK</legend>

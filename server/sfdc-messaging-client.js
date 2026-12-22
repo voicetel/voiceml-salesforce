@@ -33,8 +33,11 @@ export class SfdcMessagingClient {
         };
     }
 
-    async #json(path, { method = 'POST', body, form } = {}) {
+    async #json(path, { method = 'POST', body, form, idempotencyKey } = {}) {
         const headers = await this.#headers();
+        if (idempotencyKey) {
+            headers['Idempotency-Key'] = idempotencyKey;
+        }
         if (form) {
             // fetch sets the multipart boundary itself; a manual Content-Type would break it.
             delete headers['Content-Type'];
@@ -77,6 +80,7 @@ export class SfdcMessagingClient {
                     },
                 }],
             }),
+            idempotencyKey: `text:${entryId}`,
         });
     }
 
@@ -101,10 +105,11 @@ export class SfdcMessagingClient {
                     text,
                 }],
             }, [attachment]),
+            idempotencyKey: `attachment:${entryId}`,
         });
     }
 
-    createAgentWork({ userId, workItemId, conversationIdentifier, capacityWeight = 1 }) {
+    createAgentWork({ userId, workItemId, conversationIdentifier, capacityWeight = 1, routingCorrelationId = `agent-work:${workItemId}` }) {
         return this.#json('/api/v1/agentWork', {
             body: {
                 userId,
@@ -112,10 +117,11 @@ export class SfdcMessagingClient {
                 capacityWeight,
                 routingContext: {
                     conversationIdentifier,
-                    routingCorrelationId: randomUUID(),
+                    routingCorrelationId,
                     routingType: 'Initial',
                 },
             },
+            idempotencyKey: `agent-work:${workItemId}`,
         });
     }
 
@@ -137,6 +143,7 @@ export class SfdcMessagingClient {
                     acknowledgmentCreatedConversationEntryIdentifier: acknowledgementId,
                 }],
             },
+            idempotencyKey: `acknowledgement:${acknowledgementId}`,
         });
     }
 
