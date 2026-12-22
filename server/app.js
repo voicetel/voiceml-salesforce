@@ -627,9 +627,9 @@ export function createApp({
     app.post('/api/session/logout', authenticate, route(async (req, res) => {
         await app.locals.rtcMessageRouter?.close(req.voicemlSession);
         await eventHub.closeSession(req.voicemlSession);
-        // The session's threads and queued forwarding go with it; a Salesforce
-        // reply that was to be sent from it waits for another agent.
-        await app.locals.sfdcMessageBridge?.forget(req.voicemlSessionToken);
+        // Queued forwarding outlives the session: a customer's message still
+        // reaches Salesforce, and a reply waits for whichever agent can send it.
+        await app.locals.sfdcMessageBridge?.forget(req.voicemlSessionToken, req.voicemlSession);
         await sessionStore.destroy(req.voicemlSessionToken);
         res.json({ success: true });
     }));

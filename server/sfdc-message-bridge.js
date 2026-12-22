@@ -48,6 +48,12 @@ function isAgentMessage(event) {
 // Maps VoiceML messages to Salesforce interactions and Salesforce replies back
 // to VoiceML. The work is kept in the state database: a job survives a
 // connector restart, and a duplicate delivery joins the job already recorded.
+// The agent an inbound message belongs to; a session from before durable
+// callback routes falls back to its own key.
+function inboundOrderKey(session) {
+    return session.agentKey || session.key || key(session.sessionToken);
+}
+
 export class SfdcMessageBridge {
     // Ordering keys with a job running.
     #active = new Set();
@@ -144,7 +150,9 @@ export class SfdcMessageBridge {
     // caller can commit it together with the event it belongs to.
     async record(session, event) {
         if (event.type === 'message') {
-            return this.#record({ id: `inbound:${event.sid}`, kind: 'inbound', orderKey: session.key || key(session.sessionToken), value: event });
+            // Keyed to the agent, not to the browser session that happened to be
+            // live: the message still reaches Salesforce after that session ends.
+            return this.#record({ id: `inbound:${event.sid}`, kind: 'inbound', orderKey: inboundOrderKey(session), value: event });
         }
         if (event.type === 'message-status') {
             return this.#record({ id: `ack:${event.sid}`, kind: 'ack', value: event });
@@ -219,10 +227,14 @@ export class SfdcMessageBridge {
         return released;
     }
 
-    // Called on logout. The session's own queued work is dropped; a Salesforce
-    // reply is kept, because it chooses its sender when it runs.
-    async forget(sessionToken) {
-        await this.jobs.drop(key(sessionToken));
+    // Called on logout. Nothing queued is dropped: a customer's message still
+    // goes to Salesforce, and a Salesforce reply chooses its sender when it
+    // runs. Work recorded before inbound jobs were keyed to the agent is moved
+    // to the agent, so it does not depend on the session that is ending.
+    async forget(sessionToken, session = null) {
+        if (session?.agentKey) {
+            await this.jobs.rekey(key(sessionToken), session.agentKey);
+        }
     }
 
     // Resolves with the number of jobs still in flight once the queued work has
@@ -666,9 +678,18 @@ export class SfdcMessageBridge {
     async #execute(job) {
         const { event } = job;
         if (job.kind === 'inbound') {
-            // Nothing is ever forwarded with a session that has logged out or expired.
+            // The agent's live session if there is one, otherwise its durable
+            // callback route; never the credentials of a session that has ended.
             const session = await this.sessionStore.getByKey(job.orderKey);
-            return (session && this.#allowed(session)) ? this.handleInbound(session, event) : null;
+            if (!session) {
+                // Kept with the failed jobs, where an operator can see and replay it.
+                throw new HttpError(410, 'The agent this message arrived for has no live session or callback route', { code: 'AGENT_ROUTE_EXPIRED' });
+            }
+            if (!this.#allowed(session)) {
+                this.logger.error(`Salesforce bridge skipped ${job.id}: its VoiceML account is not the one this bridge forwards`);
+                return null;
+            }
+            return this.handleInbound(session, event);
         }
         if (job.kind === 'ack') {
             return this.handleDeliveryStatus(event);

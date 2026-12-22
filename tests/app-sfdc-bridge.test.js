@@ -129,7 +129,7 @@ describe('webhook hand-off to the Salesforce bridge', () => {
         expect(await bridge.store.bySid(INBOUND_SID)).toMatchObject({ conversationIdentifier: 'conv-1', direction: 'inbound' });
     });
 
-    it('forgets the session on logout so nothing is forwarded with it afterwards', async () => {
+    it('stops sending from a session that logged out, but still owes Salesforce the customer\'s message', async () => {
         const bridge = app.locals.sfdcMessageBridge;
         await signedWebhook({ MessageSid: INBOUND_SID, From: CUSTOMER_NUMBER, To: CALLER_ID, Body: 'Hello' });
         await settle();
@@ -141,7 +141,8 @@ describe('webhook hand-off to the Salesforce bridge', () => {
         });
         expect(loggedOut.status).toBe(200);
         expect(await bridge.sessionCount()).toBe(0);
-        expect(await bridge.pendingCount()).toBe(0);
+        // The message that arrived before logout is still owed to Salesforce.
+        expect(await bridge.pendingCount()).toBe(1);
         // The durable callback route still accepts a signed late provider event.
         expect((await signedWebhook({ MessageSid: INBOUND_SID, From: CUSTOMER_NUMBER, To: CALLER_ID, Body: 'Again' })).status).toBe(204);
         expect(await bridge.pendingCount()).toBeGreaterThanOrEqual(1);

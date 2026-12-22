@@ -183,6 +183,11 @@ export class JobStore {
 
     // Drops the work that was tied to one session. A Salesforce reply is not
     // tied to a session, so it outlives the one it would have been sent from.
+    // Moves unfinished work from one ordering key to another.
+    async rekey(from, to) {
+        return (await this.state.run('UPDATE jobs SET order_key = ? WHERE order_key = ?', to, from)).changes;
+    }
+
     async drop(orderKey) {
         return (await this.state.run('DELETE FROM jobs WHERE order_key = ?', orderKey)).changes;
     }
