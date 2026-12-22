@@ -2,6 +2,8 @@
 
 **Goal:** Sign one test agent into a Salesforce console, place and receive a call, and find the completed Voice Call records in Salesforce. Start with a sandbox or scratch org and dedicated test numbers. Real calls can incur charges.
 
+**Check your checkout.** The [v0.5.1 release](https://github.com/voicetel/voiceml-salesforce/tree/v0.5.1) requires the REST key at login and reads the agent file at startup. Server-managed REST keys and automatic file reload are later changes on `main`. Use `git describe --tags --always` to distinguish builds with the same package version.
+
 | What do you want to do? | Start here |
 | --- | --- |
 | Try the software without accounts or phone calls | [1. Run the local checks](#1-run-the-local-checks) and stop there |
@@ -194,7 +196,7 @@ SFDC_MESSAGING_ENABLED=false
 ```
 
 - **Salesforce:** `SCV_ORG_ID` pins the org. Leave `SCV_ALLOWED_ORG_IDS` empty for this single-org example, or include the same exact ID if using an allowlist. Salesforce supplies `scrtUrl` during initialization. Once confirmed, pin `SCV_SCRT_BASE_URL` to that HTTPS `*.salesforce-scrt.com` base URL. The server appends `/telephony/v1`; do not append it yourself. Your Lightning login URL is a different service.
-- **Agents:** choose either the file above or inline `VOICEML_AGENTS` JSON. Setting both to nonempty values stops startup. The connector reads the file at startup. Service environment variables already set by the host can override `.env`.
+- **Agents:** choose either the file above or inline `VOICEML_AGENTS` JSON. Setting both to nonempty values stops startup. The connector reloads valid file changes while running. Restart after changing the file path or inline environment settings. Service environment variables already set by the host can override `.env`.
 - **WebSockets:** use the actual `wss://` origin, including the correct port, without a path. For a derived domain use `wss://<account-sid>.vml.voice.tel:8443` with the actual account SID. An empty list permits any `wss:` destination. With restrictions enabled the connector also adds explicitly configured agent edges.
 - **Storage:** run a single connector process. Store the database, media and agent file on persistent storage. Use absolute paths for service managers or containers if their working directory differs. Protect the agent file and backups; keep the encryption key in a separate secret manager. Use independent secrets for each environment.
 
@@ -323,12 +325,12 @@ Use the **test user** for the final checks. An admin’s broader permissions can
 
 ### Agent sign-in card
 
-Open the assigned console and the VoiceML login in Omni-Channel. Use the six values your administrator supplied. Never send credentials in a support ticket.
+Open the assigned console and the VoiceML login in Omni-Channel. The form shows six fields. If the administrator configured `apiKey` in your server-side agent entry, leave the REST API key blank. You still need your agent access key. Never send credentials in a support ticket.
 
 | Login label | Value |
 | --- | --- |
 | Account SID | The VoiceML `AC…` account used in step 4 |
-| REST API key | The account’s authorized REST credential |
+| REST API key | Required only when the server does not supply it. A configured key takes precedence. |
 | API base URL | Usually `https://voiceml.voicetel.com`; must match the server allowlist |
 | Agent identity | Exact identity, for example `agent_1` |
 | Agent access key | The raw key printed once by `npm run agents -- add` or `rotate-key` |
@@ -367,7 +369,7 @@ Leave `SFDC_MESSAGING_ENABLED=false` until voice works. For Salesforce messaging
 
 ## 11. Maintain agent access
 
-Use the same agent file that the service reads. Make one change at a time, run `npm run agents -- check --file data/agents.json`, **restart the connector** during a safe window and verify the affected agent can sign in as expected. The file is read at startup. A change on a provisioning workstation also needs to be delivered to the host.
+Validate the updated file with `npm run agents -- check --file data/agents.json` before replacing the file on the connector host. Keep the file private and replace it atomically. The running service reloads valid changes without a restart. An invalid file can block requests with `503 AGENT_CONFIG_INVALID`. Verify sign-in for the affected agent and confirm that revoked access no longer works.
 
 | Task | Action |
 | --- | --- |
@@ -418,7 +420,7 @@ Start at the first failed checkpoint. Retest that step before changing another s
 | Metadata preflight reports `127.0.0.1` | Replace **both** URLs in the vendor definition. Keep the development override unset. |
 | Salesforce cannot find the vendor | Confirm the org alias, successful deployment, partner telephony entitlement, CLI/API support and case-sensitive `voiceML` name. |
 | Empty frame or login never acknowledged | Compare public and metadata origins, check CSP and blocked scripts, and confirm both frames are open in the same Salesforce console. Check for proxy-added `X-Frame-Options` or restrictive `frame-ancestors`. |
-| `IDENTITY_NOT_ALLOWED` / `AGENT_ACCESS_DENIED` | Run `agents -- list` through npm as in step 4. Confirm the exact identity, account and latest **raw** access key. Verify the process restarted with the correct file. |
+| `IDENTITY_NOT_ALLOWED` / `AGENT_ACCESS_DENIED` | Run `agents -- list` through npm as in step 4. Confirm the exact identity, account and latest **raw** access key. Check the service’s configured agent file and permissions. |
 | `ACCOUNT_NOT_ALLOWED` or REST authentication fails | Check the `AC…` allowlist, REST base URL, account’s REST key and server egress policy. Do not substitute the signing secret. |
 | Sign-in succeeds but registration fails | Verify the identity is enabled on the expected domain, the signing key belongs to the account, WSS is reachable and the certificate matches the edge. |
 | “Active in another tab” | Close or sign out of the owning tab. A duplicate tab with a saved session can take over. A fresh login may need retrying. Separate browsers and standalone versus Salesforce contexts can still compete. |

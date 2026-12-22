@@ -107,7 +107,7 @@ Use a scratch org and the platform’s dedicated real test numbers. Do not inven
 - [ ] Import the Contact Center with the correct public certificate and vendor API name.
 - [ ] Configure two agents with distinct `VOICEML_AGENTS` identities and signing keys, matching account bindings, server-fixed outgoing application SIDs, and separate high-entropy raw access keys; store only each key’s SHA-256 hash and use two real test DIDs.
 - [ ] Verify a wrong `agentAccessKey` or mismatched `accountSid` fails with `AGENT_ACCESS_DENIED`, and an unknown identity fails with `IDENTITY_NOT_ALLOWED`. Confirm distinct signing-key entries are enforced and unique SK keys are not being treated as the sole authentication boundary.
-- [ ] Confirm the browser login has `accountSid`, `baseUrl`, `identity`, `agentAccessKey`, and `callerId`, plus REST `apiKey` only when it is not server-managed; it does not ask for `signingKeySid`, `signingKeySecret`, or `outgoingApplicationSid`; the signing secret is never sent to the browser, while the server-fixed SID/application appear inside the signed JWT where required.
+- [ ] Confirm the browser login shows `accountSid`, `baseUrl`, `identity`, `agentAccessKey`, `callerId` and REST `apiKey`. Test a blank REST field with and without a server-managed key. Only the configured agent should succeed. The signing secret stays on the server; the signed JWT carries the signing-key and outgoing application SIDs.
 - [ ] Deploy `voiceMlRtcUtility` to the console app utility bar with `connectorUrl` set to `/utility`. Confirm it reaches the already signed-in connector, runs diagnostics without an early microphone prompt, does not register a second Device, and offers/withholds multi-call and video controls from the reported SDK capabilities.
 - [ ] Verify the agent callback URL stays usable across logout, a new sign-in and a connector restart, and expires after `CALLBACK_ROUTE_TTL_SECONDS`. Confirm late signed recording/transcription callbacks correlate without an active browser session.
 - [ ] With `OPERATOR_API_TOKEN` set, confirm `GET /api/admin/jobs` lists failed/queue-full jobs without message bodies or secrets, and replay is refused for non-failed jobs and does not duplicate an in-flight request. Confirm the endpoint is refused without the bearer token.
@@ -128,7 +128,7 @@ Use a scratch org and the platform’s dedicated real test numbers. Do not inven
 - [ ] Mute suppresses agent audio only; unmute restores it.
 - [ ] Verify Hold becomes available on connection. Confirm the far end stops hearing the agent on hold, then verify two-way audio after resume. Repeat while muted and confirm resume preserves mute. Check both Salesforce and standalone controls.
 - [ ] DTMF accepts only `0-9`, `*`, `#`, and lowercase `w`; confirm `A-D` are rejected and any delivery failure is observed on the Call `error` event because `sendDigits()` returns `void`.
-- [ ] A second initial call is rejected with status `486` through the SDK and creates no second Voice Call.
+- [ ] With call waiting unavailable, or the first call still ringing, verify a second incoming call is declined with `486` and creates no second Voice Call. With one connected call and call waiting available, verify the second call is offered. A third simultaneous inbound call should receive `486`.
 - [ ] Agent and far-end hangup each produce one terminal event and one completed SCRT record with correct duration.
 
 ### Inbound

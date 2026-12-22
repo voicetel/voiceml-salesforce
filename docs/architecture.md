@@ -137,7 +137,7 @@ The base SDK publishes command-originated `CALL_CONNECTED`/`HANGUP`; the adapter
 
 1. The official SDK emits `incoming` with a `Call`; the adapter reads its actual `From`, `To`, and `CallSid` parameters and creates a local control session.
 2. The adapter creates the SCRT Voice Call with `initiationMethod=Inbound`, then publishes `CALL_STARTED`.
-3. Salesforce accept/decline invokes the SDK `Call.accept()`/`Call.reject()` operation. A second initial call is rejected with status `486` and creates no second Voice Call.
+3. Salesforce accept/decline invokes the SDK `Call.accept()`/`Call.reject()` operation for an initial call. With one connected call and `callWaiting` available, the adapter can offer a waiting call. Otherwise an additional inbound call is declined with `486` before creating a Voice Call.
 4. A far-end termination publishes `HANGUP` and completes the SCRT record.
 
 ## Call controls, media, ICE, and CSP
