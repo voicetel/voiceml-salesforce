@@ -4,7 +4,7 @@
 
 This repository connects Salesforce Omni-Channel and Service Cloud Messaging to VoiceML without Twilio Flex, TaskRouter, or Salesforce’s simulated telephony demo. Agents work in Salesforce’s standard softphone and messaging UIs, or the included standalone conversation UI. Browser voice signalling and WebRTC media are owned by the official [`@voicetel.com/voiceml-rtc`][rtc-sdk] `Device`/`Call` SDK and travel directly between the agent’s browser and VoiceML; Express does not proxy SIP signalling or WebRTC media. SMS/MMS uses VoiceML’s Twilio-compatible Messages API and signed event callbacks.
 
-![Version](https://img.shields.io/badge/version-0.5.1-blue)
+![Version](https://img.shields.io/badge/version-0.5.2-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A522.13-blue)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause-green)
 ![Tests](https://img.shields.io/badge/tests-run%20npm%20test-blue)
@@ -218,7 +218,7 @@ Read these before deploying:
 - The connector does not resume a live call across a browser reload or close. It requests a browser warning for active calls via `closeProtection`. A later Salesforce registration attempts to mark eligible orphaned Voice Call records inactive; [cleanup is best-effort](docs/architecture.md#tab-ownership-and-orphaned-voice-calls) and does not send a hangup to the customer leg.
 - `npm run agents` manages the connector's agent file and access keys. Create signing keys and TwiML applications in VoiceML. The callback URL is stable per agent identity and account for `CALLBACK_ROUTE_TTL_SECONDS` (30 days by default), so one URL can be configured once per agent's VoiceML application. It is still sensitive and scoped to that agent.
 - Agent-configuration removal or rotation blocks subsequent RTC token mints; it does **not** revoke an already-issued JWT or active call. When immediate invalidation is required, revoke the signing key at VoiceML and end active calls rather than relying on the connector's reauthentication check.
-- TURN is not bundled. [RTC SDK][rtc-sdk] `0.6.0` defaults to public Google and Cloudflare STUN. For restrictive networks, configure a relay with `TURN_CLOUDFLARE_*` or `ICE_SERVERS`. Refreshed ICE settings are passed when dialing or answering; they do not update media settings for a call already in progress.
+- TURN is not bundled. [RTC SDK][rtc-sdk] `0.8.1` defaults to public Google and Cloudflare STUN. For restrictive networks, configure a relay with `TURN_CLOUDFLARE_*` or `ICE_SERVERS`. Refreshed ICE settings are passed when dialing or answering; they do not update media settings for a call already in progress.
 - Salesforce scratch-org validation, live VoiceML/TwiML parameter and caller-ID behavior, Call SID/callback correlation, and live Voice Call recording/transcript rendering require access to actual services and have not been run by `npm test`.
 
 <a id="requirements"></a>
