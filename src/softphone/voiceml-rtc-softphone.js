@@ -778,6 +778,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
 
         call.on('ringing', () => this.#syncProviderCallId(record));
         call.on('accept', () => this.#connected(record));
+        call.on('reconnected', () => this.#reconnected(record));
         call.on('error', (error) => {
             record.failure ||= error;
             this.#syncProviderCallId(record);
@@ -810,6 +811,25 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         if (notify) {
             this.emit('identified', { sessionId: record.sessionId, providerCallId });
         }
+    }
+
+    // A far-end REFER adopts the same Call onto a new dialog: its CallSid may
+    // be replaced (or absent for a direct extension call) and parameters.From
+    // names the new party; a refused transfer restores the previous values.
+    #reconnected(record) {
+        if (record.finished || record.finishPending) {
+            return;
+        }
+        const parameters = record.call.parameters || {};
+        const providerCallId = typeof parameters.CallSid === 'string' && parameters.CallSid !== ''
+            ? parameters.CallSid
+            : null;
+        record.providerCallId = providerCallId;
+        this.emit('reconnected', {
+            sessionId: record.sessionId,
+            providerCallId,
+            from: typeof parameters.From === 'string' && parameters.From !== '' ? parameters.From : null,
+        });
     }
 
     #connected(record) {

@@ -1,6 +1,6 @@
 import { Constants } from '@salesforce/scv-connector-base';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { CALL_SID, CUSTOMER_NUMBER, initSdk, makeSdk, RECORDING_SID, VOICE_CALL_ID } from './helpers.js';
+import { CALLER_ID, CALL_SID, CUSTOMER_NUMBER, initSdk, makeSdk, RECORDING_SID, VOICE_CALL_ID } from './helpers.js';
 
 function events(publish, eventType) {
     return publish.mock.calls.filter(([event]) => event.eventType === eventType);
@@ -180,6 +180,85 @@ describe('VoiceML SDK call lifecycle', () => {
             VOICE_CALL_ID,
             expect.objectContaining({ recordingLocation: expect.stringContaining(RECORDING_SID) }),
         );
+    });
+
+    it('re-syncs provider CallSid and caller on an inbound far-end transfer without a second Voice Call or hangup', async () => {
+        const { sdk, api, softphone, publish } = context;
+        softphone.emit('incoming', { sessionId: 'rtc-inbound-1', from: CUSTOMER_NUMBER, providerCallId: CALL_SID });
+        await viWait();
+        const call = sdk.getActiveCalls().activeCalls[0];
+        await sdk.acceptCall(call);
+        const record = sdk.calls.get('scv-test-1');
+        expect(call.phoneNumber).toBe(CUSTOMER_NUMBER);
+        expect(call.fromContact.phoneNumber).toBe(CUSTOMER_NUMBER);
+        publish.mockClear();
+        api.createVoiceCall.mockClear();
+        api.registerProviderCall.mockClear();
+
+        const nextSid = 'CA' + 'c'.repeat(32);
+        softphone.emit('reconnected', { sessionId: 'rtc-inbound-1', providerCallId: nextSid, from: 'client:carol' });
+
+        expect(record.providerCallId).toBe(nextSid);
+        expect(record.providerRegistered).toBe(nextSid);
+        expect(call.phoneNumber).toBe('client:carol');
+        expect(call.contact).toMatchObject({ id: nextSid, phoneNumber: 'client:carol', name: 'client:carol' });
+        expect(call.fromContact).toMatchObject({ id: nextSid, phoneNumber: 'client:carol', name: 'client:carol' });
+        expect(api.registerProviderCall).toHaveBeenCalledTimes(1);
+        expect(api.registerProviderCall).toHaveBeenCalledWith(nextSid, 'scv-test-1');
+        expect(api.createVoiceCall).not.toHaveBeenCalled();
+        expect(api.updateVoiceCall).not.toHaveBeenCalled();
+        expect(publish).toHaveBeenCalledTimes(1);
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.CALL_UPDATED)).toHaveLength(1);
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.CALL_UPDATED)[0][0].payload.call).toBe(call);
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.HANGUP)).toHaveLength(0);
+        expect(call.state).toBe(Constants.CALL_STATE.CONNECTED);
+
+        // Provider events after the transfer resolve by the new Call SID.
+        softphone.emit('recording', { providerCallId: nextSid, recordingSid: RECORDING_SID, duration: 3 });
+        await viWait();
+        expect(api.updateVoiceCall).toHaveBeenCalledWith(
+            expect.anything(),
+            VOICE_CALL_ID,
+            expect.objectContaining({ recordingLocation: expect.stringContaining(RECORDING_SID) }),
+        );
+    });
+
+    it('re-syncs the outbound destination on a far-end transfer and treats a refused transfer as a no-op', async () => {
+        const { sdk, api, softphone, publish } = context;
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        await sdk.handleConnected({ sessionId: 'rtc-outbound-1', providerCallId: CALL_SID });
+        const call = sdk.getActiveCalls().activeCalls[0];
+        const record = sdk.calls.get('scv-test-1');
+        publish.mockClear();
+        api.registerProviderCall.mockClear();
+
+        const nextSid = 'CA' + 'd'.repeat(32);
+        softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: nextSid, from: '+18025550177' });
+        expect(record.providerCallId).toBe(nextSid);
+        expect(call.phoneNumber).toBe('+18025550177');
+        expect(call.toContact).toMatchObject({ id: nextSid, phoneNumber: '+18025550177' });
+        expect(call.fromContact.phoneNumber).toBe(CALLER_ID);
+        expect(api.registerProviderCall).toHaveBeenCalledWith(nextSid, 'scv-test-1');
+        expect(events(publish, Constants.VOICE_EVENT_TYPE.CALL_UPDATED)).toHaveLength(1);
+
+    });
+
+    it('leaves the call and attributes unchanged when a refused transfer reconnects with the old parameters', async () => {
+        const { sdk, api, softphone, publish } = context;
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        await sdk.handleConnected({ sessionId: 'rtc-outbound-1', providerCallId: CALL_SID });
+        const call = sdk.getActiveCalls().activeCalls[0];
+        const record = sdk.calls.get('scv-test-1');
+        publish.mockClear();
+        api.registerProviderCall.mockClear();
+
+        softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: CALL_SID, from: CUSTOMER_NUMBER });
+        expect(record.providerCallId).toBe(CALL_SID);
+        expect(call.phoneNumber).toBe(CUSTOMER_NUMBER);
+        expect(call.toContact.phoneNumber).toBe(CUSTOMER_NUMBER);
+        expect(api.registerProviderCall).not.toHaveBeenCalled();
+        expect(publish).not.toHaveBeenCalled();
+        expect(call.state).toBe(Constants.CALL_STATE.CONNECTED);
     });
 
     it('restores active calls for Salesforce replay and finishes wrap-up', async () => {
