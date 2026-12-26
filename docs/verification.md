@@ -53,6 +53,7 @@ The suite covers:
 
 - Salesforce call capabilities, confirmed hold/resume results, failed changes and hangup during hold.
 - Outbound/inbound call lifecycle, far-end termination, busy rejection, wrap-up, and suppression of duplicate base-SDK events.
+- Far-end `REFER` transfer: fake Call `reconnecting`/`reconnected` with changed or missing `CallSid` and changed `From` re-syncs the same connected Salesforce call and contact, registers the replacement provider SID and emits `CALL_UPDATED`; a refused transfer leaves the restored call unchanged; no second Voice Call or hangup is published.
 - The official RTC adapter boundary: `Device` registration, token refresh, `Call` connect/accept/reject/disconnect/mute, DTMF validation, remote-audio ownership, `Call.hold()` and `Call.isOnHold()`.
 - Transactional first-login commit/rollback, replacement-login rejection during sessions or active calls, private committed-identity protection, pending start/stop invalidation, concurrent-start suppression, and disconnect-then-error accept-failure ordering.
 - Standalone registration-before-redirect, iframe request-ID acknowledgements and bounded timeout cleanup, explicit duplicate-login failure responses, logout/init serialization with bounded stop plus revocation and immediate local API/storage/agent cleanup, stale-init result handling, registered-candidate enforcement, activation-gated incoming calls, candidate-provider use for registration-time token expiry, queued asynchronous `updateToken()` failure handling, and permanent Device error retry cancellation/latching.
@@ -90,6 +91,7 @@ The following require credentials and infrastructure outside this repository and
 - Salesforce Contact Center initialization and custom login rendering with exactly the six current fields.
 - Real official-SDK registration, PSTN audio in both directions, NAT/TURN behavior, EndpointEvents delivery, and browser CSP/microphone behavior.
 - Real SCRT Voice Call creation/update, recording playback in the Voice Call UI, and transcription display.
+- A real far-end `REFER` transfer against a VoiceML/TwiML-routed call, including a refused target and a direct-extension target, confirming provider Call SID re-registration, caller identity display and `CALL_UPDATED` behavior in Salesforce.
 - A live outgoing TwiML application pass proving case-sensitive `To`, `From`, and `VendorCallKey` handling, explicit `From` caller-ID behavior, and real Call SID timing/correlation.
 - Deployed `VOICEML_AGENTS` removal/rotation behavior, including reauthentication after account, signing key/secret, outgoing application, or access-key-hash changes.
 - A live pass proving VoiceML Message StatusCallback signatures against the connector validator (the platform signs them), required before delivery-receipt verification can pass.
@@ -141,6 +143,13 @@ Use a scratch org and the platform’s dedicated real test numbers. Do not inven
 - [ ] Confirm VoiceML sends `AccountSid` on incoming client legs, and that it matches the agent's account.
 - [ ] With `device.capabilities.multiCall/callWaiting/swap/consult` supported, verify a second outbound call, a waiting inbound call, swap, and consult/cancel in both the console utility and Salesforce where controls are available. Confirm unsupported transports keep the capacity/`486` behavior.
 - [ ] Verify audio diagnostics, microphone/speaker self-tests, Media Session mute/hangup, and video start/stop with remote video display from the utility. Confirm denied/failed video leaves audio intact and tracks stop on stop, hangup and logout.
+
+### Far-end transfer
+
+- [ ] Place an established outbound or inbound call through the official SDK. Have the far end send a `REFER` to a second test number or extension while the agent call is open. Confirm the call stays connected, `reconnecting` then `reconnected` are observed, the Salesforce call remains the same `voiceCallId`/connected `PhoneCall`, its displayed party/contact updates to the transfer target, and `CALL_UPDATED` is published once with no second `CALL_CONNECTED`, `HANGUP` or Voice Call.
+- [ ] Confirm the new provider Call SID is registered for the same `vendorCallKey` and that subsequent recording/transcription callbacks and agent controls use it. For a transfer to a direct extension with no Call SID, confirm the old SID is cleared and controls still work through the local session.
+- [ ] Repeat with a target that refuses the INVITE (for example busy or decline). Confirm the SDK raises the non-fatal error then `reconnected` with the previous `parameters`, the Salesforce call/contact stay on the original party, and no `CALL_UPDATED`, registration or duplicate hangup occurs.
+- [ ] Record the SDK version, browser, platform call flow and sanitized evidence here before relying on far-end transfer behavior.
 
 ### Recording and transcription
 

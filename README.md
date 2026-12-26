@@ -125,6 +125,8 @@ Outgoing calls run the server-fixed TwiML application configured in the agent’
 
 The adapter captures the actual `Call.parameters.CallSid` after connect/ringing/accept. An outgoing SID may initially be `null`; the local adapter session ID still controls the call while the provider identifier is pending, and an `identified` event binds the real SID later. There is no browser-side SHA256, dialog-hash, or other local Call-SID derivation in the current architecture. Recording and callback correlation therefore depends on the real provider Call SID and must be validated against the live VoiceML/TwiML call path.
 
+A far-end `REFER` transfer adopts the same SDK `Call` onto a new dialog and raises `reconnecting`, then `reconnected`. The connector keeps the same Salesforce Voice Call and connected `PhoneCall`: on `reconnected` it re-syncs the provider `CallSid` and the caller/other-party identity from `Call.parameters.From`, updates the contact and direction-appropriate contact reference in place, registers a replacement provider Call SID when present (clearing it when a direct extension transfer carries none), and publishes `CALL_UPDATED` without creating another Voice Call or publishing `CALL_CONNECTED`/`HANGUP`. A refused transfer restores the previous parameters, so nothing changes. The SCRT Voice Call's initial from/to/participants remain unchanged because its update API exposes only active state, timing and recording fields. Live REFER verification remains pending.
+
 <a id="what-is-implemented"></a>
 
 ## ✨ Features
@@ -134,7 +136,7 @@ The adapter captures the actual `Call.parameters.CallSid` after connect/ringing/
 - Official `VendorConnector` and `TelephonyConnector` initialization and DTOs.
 - Custom login, agent configuration, conservative capabilities, agent status, active-call DTOs, and logout.
 - Outbound click-to-dial through the official [RTC SDK][rtc-sdk]’s `Device.connect()` and inbound `Device` `incoming` Call handling.
-- Answer, decline, hangup, after-call work, and far-end termination handling through the SDK `Call` API.
+- Answer, decline, hangup, after-call work, far-end termination, and far-end `REFER` transfer handling through the SDK `Call` API.
 - Duplicate-event suppression between Salesforce commands and provider events.
 - A second inbound call can wait when the first is connected and the transport supports call waiting. Otherwise the connector declines it with `486` before creating another Voice Call.
 
@@ -146,6 +148,7 @@ The adapter captures the actual `Call.parameters.CallSid` after connect/ringing/
 - Microphone capture is deferred to dial/answer through per-call `rtcConstraints`, not hidden-iframe initialization. Microphone selection is remembered and applied per call.
 - Mute/unmute delegates to `Call.mute()`; speaker selection uses the SDK audio helpers, and the SDK owns remote audio.
 - **Hold/resume** uses `Call.hold(true)` and `Call.hold(false)` on connected calls. Salesforce and the standalone softphone display the state confirmed by `Call.isOnHold()`.
+- **Far-end transfer:** a `REFER` followed by `reconnected` re-syncs the provider `CallSid` and the party on the line on the same connected call and publishes `CALL_UPDATED`; a refused transfer leaves the restored party unchanged.
 - DTMF allows only `0-9`, `*`, `#`, and lowercase `w`; `A-D` are removed. `sendDigits()` returns `void`, so delivery failures arrive on the Call `error` event rather than as a delivery promise result.
 - Opus-first ordering is preserved with `codecPreferences: ['opus', 'pcmu']`.
 

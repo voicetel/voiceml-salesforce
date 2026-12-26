@@ -118,6 +118,8 @@ Outgoing `Device.connect()` supplies the case-sensitive application parameters `
 
 The adapter reads the actual `Call.parameters.CallSid` when the SDK exposes it after connect, ringing, or accept. An outgoing Call SID can initially be `null`; the local adapter session ID still permits call controls while the provider identifier is pending. A later `identified` event binds the real Call SID to the Salesforce call record. There is no browser-side SHA256, dialog-hash, or other local Call-SID derivation in the current architecture.
 
+A far-end `REFER` transfer adopts the same public `Call` onto a new dialog and raises `reconnecting`, then `reconnected`. The connector represents the new party on the same Salesforce Voice Call and connected `PhoneCall`: on `reconnected`, the adapter re-reads `Call.parameters.CallSid` and `Call.parameters.From`, updates the provider Call SID (registering a replacement when present and clearing the old SID when a direct extension target has none), replaces the customer contact and the direction-appropriate `fromContact`/`toContact` with the new party, and publishes `CALL_UPDATED` with the updated `PhoneCall`. It never creates a second Voice Call or publishes a second `CALL_CONNECTED`/`HANGUP`. A refused transfer restores the previous `parameters`, so the adapter sees unchanged values and publishes nothing. The SCRT Voice Call's initial `from`, `to` and `participants` are not mutable through the connector's allowed Voice Call update fields and remain the original call metadata.
+
 ## Outbound flow
 
 1. Salesforce sends `DIAL` to the base SDK.

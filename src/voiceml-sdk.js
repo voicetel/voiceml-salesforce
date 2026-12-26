@@ -24,7 +24,7 @@ import {
     publishError,
     publishEvent,
 } from '@salesforce/scv-connector-base';
-import { activePhoneCalls, makePhoneCall } from './call-model.js';
+import { activePhoneCalls, makePhoneCall, updatePhoneCallParty } from './call-model.js';
 import { normalizeAgent, normalizeDestination, normalizeTenant } from './config.js';
 import { ConnectorError, requireCondition, VOICE_ERROR_TYPE } from './errors.js';
 import { DEVICE_ACTIVE_ELSEWHERE } from './softphone/tab-lock.js';
@@ -91,6 +91,7 @@ export class VoiceMLSdk {
             softphone.on('incoming', (event) => this.#runEvent(() => this.handleIncoming(event))),
             softphone.on('connected', (event) => this.#runEvent(() => this.handleConnected(event))),
             softphone.on('identified', (event) => this.handleIdentified(event)),
+            softphone.on('reconnected', (event) => this.handleReconnected(event)),
             softphone.on('ended', (event) => this.#runEvent(() => this.handleEnded(event))),
             softphone.on('transcription', (event) => this.#runEvent(() => this.handleTranscription(event))),
             softphone.on('recording', (event) => this.#runEvent(() => this.handleRecording(event))),
@@ -682,10 +683,11 @@ export class VoiceMLSdk {
     }
 
     #registerProviderCall(record) {
-        if (!record.providerCallId || record.providerRegistered || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
+        if (!record.providerCallId || record.providerRegistered === record.providerCallId
+            || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
             return;
         }
-        record.providerRegistered = true;
+        record.providerRegistered = record.providerCallId;
         Promise.resolve(this.api.registerProviderCall?.(record.providerCallId, record.callId))
             .catch((error) => this.reportError(error));
     }
@@ -857,6 +859,40 @@ export class VoiceMLSdk {
         if (record && record.phoneCall.state !== Constants.CALL_STATE.ENDED) {
             this.#bindSession(record, event.sessionId, event.providerCallId);
         }
+    }
+
+    // A far-end transfer stays one Salesforce Voice Call and one connected
+    // call; the provider CallSid and the party on the line are re-synced and a
+    // CALL_UPDATED refreshes Salesforce. A refused transfer restores the old
+    // parameters, so neither changes and no update is emitted.
+    handleReconnected(event = {}) {
+        const record = this.#recordBySession(event.sessionId);
+        if (!record || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
+            return;
+        }
+        const providerCallId = typeof event.providerCallId === 'string' && event.providerCallId !== ''
+            ? event.providerCallId
+            : null;
+        const providerChanged = event.providerCallId !== undefined && record.providerCallId !== providerCallId;
+        if (providerChanged) {
+            record.providerCallId = providerCallId;
+            if (providerCallId) {
+                this.#registerProviderCall(record);
+            }
+        }
+        const from = typeof event.from === 'string' ? event.from.trim() : '';
+        const partyChanged = from !== '' && from !== record.phoneCall.phoneNumber;
+        if (!providerChanged && !partyChanged) {
+            return;
+        }
+        updatePhoneCallParty(record.phoneCall, {
+            phoneNumber: partyChanged ? from : record.phoneCall.phoneNumber,
+            providerCallId: providerCallId ?? record.providerCallId,
+        });
+        this.#emit({
+            eventType: Constants.VOICE_EVENT_TYPE.CALL_UPDATED,
+            payload: new CallResult({ call: record.phoneCall }),
+        });
     }
 
     async handleConnected(event) {

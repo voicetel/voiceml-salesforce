@@ -5,6 +5,7 @@ The connector tracks npm's `latest` tag for `@voicetel.com/voiceml-rtc` and test
 | RTC SDK surface | Connector wiring | Salesforce / console surface | Gate and status |
 | --- | --- | --- | --- |
 | `Device`, `Call`, register/reconnect, token refresh, ICE and media recovery | `VoiceMLRtcSoftphone` and `VoiceMLSdk` | Native Service Cloud Voice softphone and call records | Enabled; live audio/network validation remains on the checklist |
+| `Call` far-end `REFER` transfer (`reconnecting` / `reconnected`) | `VoiceMLRtcSoftphone` re-syncs provider `CallSid` and `From`; `VoiceMLSdk.handleReconnected()` updates the same `PhoneCall` contact and emits `CALL_UPDATED` | Native connected call view updates in place on the same Voice Call | Automated fake-Call coverage including refusal and direct-extension targets; live REFER verification pending |
 | `call.hold()` / `call.isOnHold()` | `softphone.hold()`, `sdk.hold()/resume()`, call-state sync | Native Hold/Resume and `HOLD_TOGGLE`; console utility per-call buttons | Connected calls; live hold-audio verification pending |
 | `call.mute()` and mute state | `softphone.mute()`, `sdk.mute()/unmute()` | Native mute controls and `MUTE_TOGGLE` | Enabled |
 | `device.capabilities.multiCall`, `connectAdditional()` | `softphone.dial({ additional: true })`, `sdk.dial()` when another connected call exists | Native second outbound call / console utility Add call | Requires SDK capability; unsupported transports keep the busy `486`/capacity behavior |

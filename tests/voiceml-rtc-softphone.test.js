@@ -518,6 +518,57 @@ describe('official VoiceML RTC softphone adapter', () => {
         expect(ended).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'rtc-1', reason: 'ended' }));
     });
 
+    it('re-syncs provider CallSid and caller identity after a far-end transfer, including refusal and direct extension', async () => {
+        await softphone.start();
+        const reconnected = vi.fn();
+        const connected = vi.fn();
+        softphone.on('reconnected', reconnected);
+        softphone.on('connected', connected);
+        const call = new FakeCall({
+            status: 'pending',
+            parameters: { From: CUSTOMER_NUMBER, To: 'client:agent1', CallSid: CALL_SID },
+        });
+        softphone.device.incoming(call);
+        const accepting = softphone.accept('rtc-1');
+        call.open();
+        await accepting;
+        expect(connected).toHaveBeenCalledOnce();
+
+        const nextSid = 'CA' + 'b'.repeat(32);
+        call.emit('reconnecting', new Error('media interrupted'));
+        call.parameters.CallSid = nextSid;
+        call.parameters.From = 'client:carol';
+        call.emit('reconnected');
+        expect(reconnected).toHaveBeenLastCalledWith({
+            sessionId: 'rtc-1',
+            providerCallId: nextSid,
+            from: 'client:carol',
+        });
+
+        // A refused target restores the previous dialog and its parameters.
+        call.emit('reconnecting', new Error('target refused'));
+        call.parameters.CallSid = CALL_SID;
+        call.parameters.From = CUSTOMER_NUMBER;
+        call.emit('reconnected');
+        expect(reconnected).toHaveBeenLastCalledWith({
+            sessionId: 'rtc-1',
+            providerCallId: CALL_SID,
+            from: CUSTOMER_NUMBER,
+        });
+
+        // A direct extension target carries no CallSid; the old one is gone.
+        call.parameters.CallSid = undefined;
+        call.parameters.From = '1002';
+        call.emit('reconnected');
+        expect(reconnected).toHaveBeenLastCalledWith({
+            sessionId: 'rtc-1',
+            providerCallId: null,
+            from: '1002',
+        });
+        expect(connected).toHaveBeenCalledOnce();
+        expect(call.status()).toBe('open');
+    });
+
     it('marks an unanswered outbound failure as failed and preserves the SDK error', async () => {
         await softphone.start();
         const ended = vi.fn();
