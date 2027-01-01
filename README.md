@@ -683,7 +683,7 @@ X-CSRF-Token: <agent-csrf-token>
 | `PATCH /api/scv/voice-calls/{voiceCallId}` | Agent | Update SCRT Voice Call state, durations, or recording location |
 | `POST /api/scv/voice-calls/{vendorCallKey}/messages` | Agent | Create a final transcript message |
 | `POST /api/scv/voice-calls/{vendorCallKey}/realtime-transcripts` | Agent | Forward interim transcription events |
-| `POST /api/voiceml/calls/{callSid}/register` | Agent | Bind a provider Call SID to a Voice Call this session owns, enabling call control and transfer authorization. Optional `previousCallSids` retains earlier SIDs as callback aliases during handoff or transfer |
+| `POST /api/voiceml/calls/{callSid}/register` | Agent | Bind a provider Call SID to a Voice Call this session owns, enabling call control and transfer authorization. Optional `previousRegistrations` and `registrationSequence` preserve ordered earlier SIDs as callback aliases during handoff or transfer |
 | `POST /api/voiceml/calls/{callSid}/transfer` | Agent | Application-level blind transfer to an E.164 number or `client:<identity>` |
 | `POST /api/voiceml/calls/{callSid}/conference` | Agent | Move customer/agent legs into a deterministic VoiceML conference |
 | `POST /api/voiceml/conferences/{conferenceId}/participants` | Agent | Add a participant (`To`, optional `From`, `muted`) when conference control is enabled |

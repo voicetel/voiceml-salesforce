@@ -91,6 +91,42 @@ describe('recordings are written to their Voice Call by the server', () => {
         expect(await app.locals.recordingSync.counts()).toEqual({ pending: 0, failed: 0 });
     });
 
+    it('persists durable transcription context for an earlier Call SID alias', async () => {
+        await placeCall();
+        const nextSid = `CA${'9'.repeat(32)}`;
+        expect((await call(`/voiceml/calls/${nextSid}/register`, {
+            vendorCallKey: VENDOR_CALL_KEY,
+            previousRegistrations: [{ callSid: CALL_SID, registrationSequence: 1 }],
+            registrationSequence: 2,
+        })).status).toBe(200);
+        await recordingCallback({
+            AccountSid: sessionCredentials().accountSid,
+            CallSid: CALL_SID,
+            TranscriptionEvent: 'transcription-content',
+            TranscriptionData: JSON.stringify({ transcript: 'hello' }),
+            Track: 'inbound_track',
+            SequenceId: '1',
+            Timestamp: new Date().toISOString(),
+            Final: 'true',
+        });
+        const rows = await state.all('SELECT value FROM events');
+        const events = rows.map((row) => state.open(row.value));
+        const transcription = events.find((event) => event.type === 'transcription');
+        expect(transcription.vendorCallKey).toBe(VENDOR_CALL_KEY);
+        expect(transcription.tenant).toMatchObject({ orgId: tenant().orgId });
+        expect(transcription.agentId).toBe(sessionCredentials().identity);
+    });
+
+    it('refuses to bind a SID to a different Voice Call', async () => {
+        await placeCall();
+        expect((await call('/scv/voice-calls', { tenant: tenant(), vendorCallKey: 'scv-call-2' })).status).toBe(200);
+        const response = await call(`/voiceml/calls/${CALL_SID}/register`, {
+            vendorCallKey: 'scv-call-2',
+            registrationSequence: 2,
+        });
+        expect(response.status).toBe(409);
+    });
+
     it('retries the Salesforce write until it is accepted', async () => {
         await placeCall();
         scvClient.updateVoiceCall

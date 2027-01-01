@@ -121,6 +121,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
     #handoffDevices = new Map();
     #retiredDevices = new Set();
     #handoffTokenRefreshes = new WeakMap();
+    #handoffIceServers = new WeakMap();
 
     constructor({
         configuration = null,
@@ -508,7 +509,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             this.emit('error', { sessionId: record?.sessionId, error });
         });
         device.on('incoming', (call) => {
-            if (this.#activeDevice !== device || !this.ready) {
+            if (this.#handoffInProgress() || this.#activeDevice !== device || !this.ready) {
                 call.reject({ statusCode: 503 });
                 return;
             }
@@ -579,6 +580,9 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 return false;
             }
             validateCredential(credential, this.#identity, true);
+            if (this.#accountSid && (!credential.accountSid || !sameAccount(credential.accountSid, this.#accountSid))) {
+                throw permanentTokenError('The refreshed VoiceML access token belongs to a different VoiceML account');
+            }
             device.updateOptions?.({ tokenRefreshMs: refreshLead(credential, this.tokenRefreshMs, this.now()) });
             const removeErrorListener = throwOnError
                 ? temporaryListener(device, 'error', (error) => { deviceError ||= error; })
@@ -903,6 +907,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 || record.call !== sourceCall || record.finished) {
                 throw new Error('VoiceML session changed during Device handoff');
             }
+            const refreshedIceServers = this.#handoffIceServers.get(target);
             // The target owns the call even if its registration drops while the
             // takeover is in flight. Never destroy that call as a rollback.
             this.#handoffDevices.delete(target);
@@ -922,6 +927,12 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             }
             this.#adoptHandoff(record, sourceCall, result.value, target);
             adopted = true;
+            if (refreshedIceServers) {
+                // Applies to subsequent calls only; the handed-off Call keeps
+                // the ICE list with which its target connection was created.
+                this.updateIceServers(refreshedIceServers);
+            }
+            this.#handoffIceServers.delete(target);
             this.#retireHandoffDevice(device, sourceCall);
             return { sessionId: record.sessionId, providerCallId: record.providerCallId };
         } catch (error) {
@@ -996,6 +1007,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             target.destroy();
             throw new Error('VoiceML session changed during Device handoff');
         }
+        this.#handoffIceServers.set(target, iceServers);
         this.#configureDevice(target);
         this.#handoffDevices.set(target, { tokenProvider, generation });
         this.#deviceTokenProviders.set(target, tokenProvider);
@@ -1008,6 +1020,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         target.on('destroyed', () => {
             this.#handoffDevices.delete(target);
             this.#handoffTokenRefreshes.delete(target);
+            this.#handoffIceServers.delete(target);
             this.#deviceTokenProviders.delete(target);
         });
         return target;
@@ -1026,7 +1039,10 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             target.updateOptions?.({ tokenRefreshMs: refreshLead(credential, this.tokenRefreshMs, this.now()) });
             target.updateToken?.(credential.token);
             if (credential.iceServers?.length) {
-                this.updateIceServers(credential.iceServers);
+                // The SDK cannot replace ICE on an existing call. Keep the
+                // construction-time list on this call and apply a newer list
+                // to the adapter for subsequent calls at commit.
+                this.#handoffIceServers.set(target, credential.iceServers);
             }
             return true;
         })().catch((error) => {
@@ -1047,6 +1063,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         }
         this.#handoffDevices.delete(target);
         this.#handoffTokenRefreshes.delete(target);
+        this.#handoffIceServers.delete(target);
         this.#deviceTokenProviders.delete(target);
         try {
             target.destroy();

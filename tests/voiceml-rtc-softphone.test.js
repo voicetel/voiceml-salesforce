@@ -652,6 +652,20 @@ describe('official VoiceML RTC softphone adapter', () => {
         expect(softphone.iceServers).toBe(initialIce);
     });
 
+    it('rejects a cross-account token refresh without replacing the current token', async () => {
+        const accountSid = 'AC11111111111111111111111111111111';
+        tokenProvider.mockReset().mockResolvedValue({ token: 'token-1', identity: 'agent1', accountSid });
+        await softphone.start();
+        const device = softphone.device;
+        tokenProvider.mockResolvedValue({ token: 'token-2', identity: 'agent1', accountSid: 'AC22222222222222222222222222222222' });
+        const errors = vi.fn();
+        softphone.on('error', errors);
+        device.emit('tokenWillExpire', device);
+        await vi.waitFor(() => expect(errors).toHaveBeenCalled());
+        expect(device.updateToken).not.toHaveBeenCalled();
+        expect(device.token).toBe('token-1');
+    });
+
     it('refreshes expiring tokens and uses new ICE servers on the next call', async () => {
         await softphone.start();
         const device = softphone.device;
@@ -1024,6 +1038,25 @@ describe('official VoiceML RTC softphone adapter', () => {
         await softphone.stop();
     });
 
+    it('rejects incoming calls while a handoff is pending', async () => {
+        await softphone.start();
+        const source = softphone.device;
+        const { sessionId } = await softphone.dial({ destination: CUSTOMER_NUMBER });
+        source.outgoing.open();
+        const targetCredential = deferred();
+        tokenProvider.mockReturnValueOnce(targetCredential.promise);
+        source.handoffCall = vi.fn(async () => { throw new Error('stop handoff'); });
+        const handoff = softphone.handoffDevice(sessionId);
+        await vi.waitFor(() => expect(tokenProvider).toHaveBeenCalledTimes(2));
+        const incoming = new FakeCall({ status: 'pending', parameters: { CallSid: CALL_SID } });
+        source.incoming(incoming);
+        expect(incoming.reject).toHaveBeenCalledWith({ statusCode: 503 });
+        expect(softphone.sessions.size).toBe(1);
+        targetCredential.resolve({ token: 'token-2', identity: 'agent1' });
+        await expect(handoff).rejects.toThrow('stop handoff');
+        await softphone.stop();
+    });
+
     it('gates handoff instead of dropping a selected microphone', async () => {
         await softphone.start();
         const source = softphone.device;
@@ -1047,6 +1080,7 @@ describe('official VoiceML RTC softphone adapter', () => {
         source.outgoing.parameters.CallSid = CALL_SID;
         source.outgoing.open();
         const refresh = deferred();
+        const handoffIce = [{ urls: 'stun:stun.example.com:3478' }];
         let target;
         tokenProvider.mockResolvedValueOnce({ token: 'token-2', identity: 'agent1' });
         tokenProvider.mockReturnValueOnce(refresh.promise);
@@ -1062,9 +1096,11 @@ describe('official VoiceML RTC softphone adapter', () => {
         const handoff = softphone.handoffDevice(sessionId);
         await vi.waitFor(() => expect(tokenProvider).toHaveBeenCalledTimes(3));
         expect(target.updateToken).not.toHaveBeenCalled();
-        refresh.resolve({ token: 'token-3', identity: 'agent1' });
+        refresh.resolve({ token: 'token-3', identity: 'agent1', iceServers: handoffIce });
         await handoff;
         expect(target.updateToken).toHaveBeenCalledWith('token-3');
+        expect(target.options.sip.iceServers).toEqual(initialIce);
+        expect(softphone.iceServers).toEqual(handoffIce);
         expect(softphone.device).toBe(target);
         await softphone.stop();
     });

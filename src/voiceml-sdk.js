@@ -31,6 +31,13 @@ import { DEVICE_ACTIVE_ELSEWHERE } from './softphone/tab-lock.js';
 
 const TERMINAL_REASON = 'ended';
 
+let lastRegistrationSequence = 0;
+
+function nextRegistrationSequence() {
+    lastRegistrationSequence = Math.max(Date.now(), lastRegistrationSequence + 1);
+    return lastRegistrationSequence;
+}
+
 function recordingSidFromUrl(value) {
     if (!value) {
         return null;
@@ -624,6 +631,11 @@ export class VoiceMLSdk {
             providerCallId: providerCallId || null,
             providerCallIds: new Set(providerCallId ? [providerCallId] : []),
             providerAliasesRegistered: new Set(),
+            providerRegistrationHistory: [],
+            providerRegistrationSequence: 0,
+            providerRegisteredSequence: 0,
+            providerRegistrationPending: false,
+            providerRegistrationSid: null,
             providerRegistration: Promise.resolve(),
             startedAt: this.now(),
             answeredAt: null,
@@ -688,27 +700,40 @@ export class VoiceMLSdk {
     }
 
     #registerProviderCall(record, callSid = record.providerCallId) {
-        if (!callSid || record.providerRegistered === callSid || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
+        if (!callSid || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
             return record.providerRegistration || Promise.resolve();
         }
+        if (record.providerRegistrationPending && record.providerRegistrationSid === callSid) {
+            return record.providerRegistration;
+        }
+        if (!record.providerRegistrationPending && record.providerRegistered === callSid && record.providerCallId === callSid) {
+            return record.providerRegistration || Promise.resolve();
+        }
+        const aliasesRegistered = record.providerAliasesRegistered || (record.providerAliasesRegistered = new Set());
+        const previousRegistrations = record.providerRegistrationHistory.filter((entry) => entry.callSid !== callSid && !aliasesRegistered.has(entry.callSid));
+        const sequence = nextRegistrationSequence();
+        record.providerRegistrationSequence = sequence;
+        record.providerRegistrationHistory.push({ callSid, registrationSequence: sequence });
+        record.providerRegistrationPending = true;
+        record.providerRegistrationSid = callSid;
         const previous = record.providerRegistration || Promise.resolve();
         const registration = previous.catch(() => {}).then(async () => {
-            if (record.providerRegistered === callSid) {
+            if (record.providerRegistered === callSid && record.providerRegisteredSequence >= sequence) {
                 return;
             }
-            const aliasesRegistered = record.providerAliasesRegistered || (record.providerAliasesRegistered = new Set());
-            const previousCallIds = [...record.providerCallIds].filter((sid) => sid !== callSid && !aliasesRegistered.has(sid));
-            if (previousCallIds.length) {
-                await this.api.registerProviderCall?.(callSid, record.callId, previousCallIds);
-            } else {
-                await this.api.registerProviderCall?.(callSid, record.callId);
-            }
+            await this.api.registerProviderCall?.(callSid, record.callId, previousRegistrations, sequence);
             // Only a confirmed response makes this SID registered. A failure
             // leaves it retryable by a later identification or callback.
             record.providerRegistered = callSid;
+            record.providerRegisteredSequence = sequence;
             aliasesRegistered.add(callSid);
-            for (const sid of previousCallIds) {
-                aliasesRegistered.add(sid);
+            for (const entry of previousRegistrations) {
+                aliasesRegistered.add(entry.callSid);
+            }
+        }).finally(() => {
+            if (record.providerRegistrationSid === callSid && record.providerRegistrationSequence === sequence) {
+                record.providerRegistrationPending = false;
+                record.providerRegistrationSid = null;
             }
         });
         record.providerRegistration = registration.catch((error) => this.reportError(error));
@@ -913,6 +938,13 @@ export class VoiceMLSdk {
             ? event.providerCallId
             : null;
         const providerChanged = event.providerCallId !== undefined && record.providerCallId !== providerCallId;
+        const from = typeof event.from === 'string' ? event.from.trim() : '';
+        const partyChanged = from !== '' && from !== record.phoneCall.phoneNumber;
+        if (!providerChanged && !partyChanged) {
+            // A refused transfer that restores identical parameters is a no-op,
+            // even when an earlier registration is still pending or failing.
+            return;
+        }
         if (providerChanged) {
             record.providerCallId = providerCallId;
             if (providerCallId) {
@@ -930,13 +962,10 @@ export class VoiceMLSdk {
                 return;
             }
         }
-        const from = typeof event.from === 'string' ? event.from.trim() : '';
-        const partyChanged = from !== '' && from !== record.phoneCall.phoneNumber;
-        if (!providerChanged && !partyChanged) {
-            return;
-        }
+        const currentFrom = typeof event.from === 'string' ? event.from.trim() : '';
+        const currentPartyChanged = currentFrom !== '' && currentFrom !== record.phoneCall.phoneNumber;
         updatePhoneCallParty(record.phoneCall, {
-            phoneNumber: partyChanged ? from : record.phoneCall.phoneNumber,
+            phoneNumber: currentPartyChanged ? currentFrom : record.phoneCall.phoneNumber,
             providerCallId: providerCallId ?? record.providerCallId,
         });
         this.#emit({
@@ -1323,26 +1352,35 @@ export class VoiceMLSdk {
     }
 
     async handleTranscription(event) {
+        if (!event.text?.trim()) {
+            return;
+        }
         const record = this.#recordByEvent(event);
-        if (!record || !event.text?.trim() || !this.tenant) {
+        const vendorCallKey = record?.callId || event.vendorCallKey;
+        const tenant = record ? (this.tenant || event.tenant) : event.tenant;
+        const agentId = record
+            ? (this.agent?.id || event.agentId || this.softphone.configuration?.identity)
+            : (event.agentId || this.agent?.id || this.softphone.configuration?.identity);
+        if (!vendorCallKey || !tenant || !agentId) {
             return;
         }
         // Events are matched on the agent's own call leg (its Call SID), and a
         // track is named from that leg's side: inbound_track is the audio VoiceML
-        // receives from the leg's participant, which is the agent.
+        // receives from the leg's participant, which is the agent. Enriched
+        // events remain deliverable after the original browser record is gone.
         const senderType = event.senderType || (event.track === 'inbound_track' ? 'HUMAN_AGENT' : 'END_USER');
         const transcript = {
-            messageId: event.messageId || `${record.callId}:${event.startTime || this.now().getTime()}`,
+            messageId: event.messageId || `${vendorCallKey}:${event.startTime || this.now().getTime()}`,
             content: event.text.trim(),
             senderType,
-            participantId: senderType === 'HUMAN_AGENT' ? this.agent.id : `${record.callId}END_USER`,
+            participantId: senderType === 'HUMAN_AGENT' ? agentId : `${vendorCallKey}END_USER`,
             startTime: event.startTime || this.now().getTime(),
             endTime: event.endTime || this.now().getTime(),
         };
         if (event.final === false) {
-            await this.api.sendRealtimeTranscript(this.tenant, record.callId, [transcript]);
+            await this.api.sendRealtimeTranscript(tenant, vendorCallKey, [transcript]);
         } else {
-            await this.api.createTranscript(this.tenant, record.callId, transcript);
+            await this.api.createTranscript(tenant, vendorCallKey, transcript);
         }
     }
 
