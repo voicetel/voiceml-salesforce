@@ -790,6 +790,18 @@ export class VoiceMLSdk {
         });
     }
 
+    // Internal same-agent Device handoff. This is deliberately not exposed on
+    // VoiceMLTelephonyConnector or the console utility until the paired-device
+    // live checks in docs/verification.md are recorded.
+    async handoffDevice(call) {
+        requireCondition(this.ready, 'VoiceML agent is not initialized', Constants.VOICE_ERROR_TYPE.AGENT_NOT_INITIALIZED);
+        const record = this.#record(call);
+        const controls = this.softphone.capabilities || {};
+        requireCondition(controls.deviceHandoff, 'Device handoff is not supported by this transport', VOICE_ERROR_TYPE.CAN_NOT_SWAP_PARTICIPANTS);
+        await this.softphone.handoffDevice(record.sessionId);
+        return new CallResult({ call: record.phoneCall });
+    }
+
     async handleIncoming(event) {
         requireCondition(this.ready, 'VoiceML agent is not initialized', Constants.VOICE_ERROR_TYPE.AGENT_NOT_INITIALIZED);
         const active = activePhoneCalls(this.calls);

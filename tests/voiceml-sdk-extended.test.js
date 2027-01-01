@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { Constants } from '@salesforce/scv-connector-base';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CALL_SID, CUSTOMER_NUMBER, initSdk, makeSdk } from './helpers.js';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -78,6 +79,40 @@ describe('RTC SDK extended controls', () => {
         expect(second.callInfo.isOnHold).toBe(true);
         expect(result.calls).toHaveLength(2);
         expect(sdk.getVoiceCapabilities().hasSwap).toBe(true);
+    });
+
+    it('keeps one Salesforce call when an internal Device handoff changes provider identity', async () => {
+        const { sdk, softphone, api, publish } = context;
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        await sdk.handleConnected({ sessionId: 'rtc-outbound-1', providerCallId: CALL_SID });
+        const call = sdk.getActiveCalls().activeCalls[0];
+        const nextSid = `CA${'c'.repeat(32)}`;
+        const connectedEvents = () => publish.mock.calls.filter(([event]) => event.eventType === Constants.VOICE_EVENT_TYPE.CALL_CONNECTED).length;
+        const connectedBefore = connectedEvents();
+        softphone.capabilities.deviceHandoff = true;
+        softphone.handoffDevice = vi.fn(async (sessionId) => {
+            softphone.emit('reconnected', { sessionId, providerCallId: nextSid, from: CUSTOMER_NUMBER });
+            return { sessionId, providerCallId: nextSid };
+        });
+
+        const result = await sdk.handoffDevice(call);
+        expect(result.call).toBe(call);
+        expect(softphone.handoffDevice).toHaveBeenCalledWith('rtc-outbound-1');
+        expect(sdk.getActiveCalls().activeCalls).toHaveLength(1);
+        expect(api.createVoiceCall).toHaveBeenCalledTimes(1);
+        expect(api.registerProviderCall).toHaveBeenCalledWith(nextSid, 'scv-test-1');
+        expect(connectedEvents()).toBe(connectedBefore);
+        expect(publish.mock.calls.filter(([event]) => event.eventType === Constants.VOICE_EVENT_TYPE.CALL_UPDATED)).toHaveLength(1);
+    });
+
+    it('gates internal Device handoff on the provider capability', async () => {
+        const { sdk, softphone } = context;
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        const call = sdk.getActiveCalls().activeCalls[0];
+        softphone.handoffDevice = vi.fn();
+        softphone.capabilities.deviceHandoff = false;
+        await expect(sdk.handoffDevice(call)).rejects.toMatchObject({ type: 'CAN_NOT_SWAP_PARTICIPANTS' });
+        expect(softphone.handoffDevice).not.toHaveBeenCalled();
     });
 
     it('starts and cancels a consult through the transport', async () => {

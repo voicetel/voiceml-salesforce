@@ -107,6 +107,7 @@ class FakeDevice extends FakeEmitter {
             swap: { supported: true },
             consult: { supported: true },
             cancelConsult: { supported: true },
+            deviceHandoff: { supported: true },
         };
         this.messages = {
             isSupported: true,
@@ -138,6 +139,10 @@ class FakeDevice extends FakeEmitter {
             this.state = 'registered';
             this.identity = 'agent1';
             this.emit('registered');
+        });
+        this.unregister = vi.fn(async () => {
+            this.state = 'unregistered';
+            this.emit('unregistered');
         });
         this.destroy = vi.fn(() => {
             if (this.state === 'destroyed') return;
@@ -894,6 +899,172 @@ describe('official VoiceML RTC softphone adapter', () => {
         expect(consult.sessionId).toBeTruthy();
         await softphone.cancelConsult(consult.sessionId);
         expect(softphone.device.cancelConsult).toHaveBeenCalledWith(softphone.device.consulted);
+    });
+
+    it('hands off to a registered same-agent Device and keeps one call identity', async () => {
+        await softphone.start();
+        const source = softphone.device;
+        const connected = vi.fn();
+        const reconnected = vi.fn();
+        const ended = vi.fn();
+        softphone.on('connected', connected);
+        softphone.on('reconnected', reconnected);
+        softphone.on('ended', ended);
+        const { sessionId } = await softphone.dial({ destination: CUSTOMER_NUMBER });
+        const sourceCall = source.outgoing;
+        sourceCall.parameters.CallSid = CALL_SID;
+        sourceCall.parameters.From = CUSTOMER_NUMBER;
+        sourceCall.open();
+        const nextSid = `CA${'b'.repeat(32)}`;
+        let target;
+        source.handoffCall = vi.fn(async (call, candidate) => {
+            expect(call).toBe(sourceCall);
+            target = candidate;
+            const handed = new FakeCall({ status: 'open', parameters: { CallSid: nextSid, From: CUSTOMER_NUMBER } });
+            candidate.calls.push(handed);
+            candidate.handed = handed;
+            return { status: 'ok', value: handed };
+        });
+
+        const result = await softphone.handoffDevice(sessionId);
+        expect(result).toEqual({ sessionId, providerCallId: nextSid });
+        expect(target).toBe(FakeDevice.instances[1]);
+        expect(target.state).toBe('registered');
+        expect(target.register).toHaveBeenCalledOnce();
+        expect(source.unregister).toHaveBeenCalledOnce();
+        expect(source.state).toBe('unregistered');
+        expect(softphone.device).toBe(target);
+        expect(reconnected).toHaveBeenCalledWith({ sessionId, providerCallId: nextSid, from: CUSTOMER_NUMBER });
+        expect(connected).toHaveBeenCalledOnce();
+        expect(JSON.stringify(result)).not.toMatch(/token|connectToken/i);
+
+        // The old isolated dialog can close without ending the Salesforce call.
+        sourceCall.disconnect();
+        await Promise.resolve();
+        expect(ended).not.toHaveBeenCalled();
+        expect(source.destroy).toHaveBeenCalled();
+        await softphone.hold(sessionId, true);
+        expect(target.handed.hold).toHaveBeenCalledWith(true);
+
+        // The committed target refreshes its token without another registration.
+        tokenProvider.mockResolvedValueOnce({ token: 'token-3', identity: 'agent1' });
+        target.emit('tokenWillExpire', target);
+        await vi.waitFor(() => expect(target.updateToken).toHaveBeenCalledWith('token-3'));
+        expect(target.register).toHaveBeenCalledOnce();
+
+        target.handed.disconnect();
+        await vi.waitFor(() => expect(ended).toHaveBeenCalledOnce());
+        expect(target.destroy).not.toHaveBeenCalled();
+        await softphone.stop();
+        expect(target.destroy).toHaveBeenCalled();
+    });
+
+    it('uses the new registered Device for a repeated handoff', async () => {
+        await softphone.start();
+        const first = softphone.device;
+        const { sessionId } = await softphone.dial({ destination: CUSTOMER_NUMBER });
+        first.outgoing.parameters.CallSid = CALL_SID;
+        first.outgoing.open();
+        const secondSid = `CA${'b'.repeat(32)}`;
+        first.handoffCall = vi.fn(async (call, target) => {
+            const handed = new FakeCall({ status: 'open', parameters: { CallSid: secondSid, From: CUSTOMER_NUMBER } });
+            target.calls.push(handed);
+            target.handed = handed;
+            return { status: 'ok', value: handed };
+        });
+        await softphone.handoffDevice(sessionId);
+        const second = softphone.device;
+        expect(second).not.toBe(first);
+        expect(second.state).toBe('registered');
+        const secondCall = second.handed;
+        const thirdSid = `CA${'c'.repeat(32)}`;
+        second.handoffCall = vi.fn(async (call, target) => {
+            expect(call).toBe(secondCall);
+            const handed = new FakeCall({ status: 'open', parameters: { CallSid: thirdSid, From: CUSTOMER_NUMBER } });
+            target.calls.push(handed);
+            target.handed = handed;
+            return { status: 'ok', value: handed };
+        });
+
+        const result = await softphone.handoffDevice(sessionId);
+        const third = softphone.device;
+        expect(third).not.toBe(second);
+        expect(third.state).toBe('registered');
+        expect(second.state).toBe('unregistered');
+        expect(result).toEqual({ sessionId, providerCallId: thirdSid });
+        await softphone.hold(sessionId, true);
+        expect(third.handed.hold).toHaveBeenCalledWith(true);
+        await softphone.stop();
+    });
+
+    it('keeps the handed-off call when target registration drops during takeover', async () => {
+        await softphone.start();
+        const source = softphone.device;
+        const { sessionId } = await softphone.dial({ destination: CUSTOMER_NUMBER });
+        source.outgoing.open();
+        const unregistered = vi.fn();
+        softphone.on('unregistered', unregistered);
+        let target;
+        source.handoffCall = vi.fn(async (call, candidate) => {
+            target = candidate;
+            candidate.state = 'unregistered';
+            const handed = new FakeCall({ status: 'open', parameters: { CallSid: CALL_SID } });
+            candidate.calls.push(handed);
+            candidate.handed = handed;
+            return { status: 'ok', value: handed };
+        });
+
+        await expect(softphone.handoffDevice(sessionId)).resolves.toMatchObject({ sessionId });
+        expect(softphone.device).toBe(target);
+        expect(softphone.ready).toBe(false);
+        expect(target.destroy).not.toHaveBeenCalled();
+        expect(unregistered).toHaveBeenCalledWith({ reason: 'registration-lost' });
+        target.state = 'registered';
+        target.emit('registered');
+        expect(softphone.ready).toBe(true);
+        await softphone.stop();
+    });
+
+    it('refuses an unsupported handoff without minting a target credential', async () => {
+        await softphone.start();
+        const source = softphone.device;
+        source.capabilities.deviceHandoff = { supported: false, reason: 'not available' };
+        const { sessionId } = await softphone.dial({ destination: CUSTOMER_NUMBER });
+        source.outgoing.open();
+        const deviceCount = FakeDevice.instances.length;
+        const tokenCount = tokenProvider.mock.calls.length;
+        await expect(softphone.handoffDevice(sessionId)).rejects.toMatchObject({ code: 'CONTROL_UNSUPPORTED' });
+        expect(FakeDevice.instances).toHaveLength(deviceCount);
+        expect(tokenProvider).toHaveBeenCalledTimes(tokenCount);
+    });
+
+    it('restores the source call when the target handoff fails', async () => {
+        await softphone.start();
+        const source = softphone.device;
+        const { sessionId } = await softphone.dial({ destination: CUSTOMER_NUMBER });
+        const sourceCall = source.outgoing;
+        sourceCall.open();
+        source.handoffCall = vi.fn(async () => { throw new Error('target refused'); });
+        await expect(softphone.handoffDevice(sessionId)).rejects.toThrow('target refused');
+        expect(FakeDevice.instances[1].destroy).toHaveBeenCalled();
+        await softphone.hold(sessionId, false);
+        expect(sourceCall.hold).toHaveBeenCalledWith(false);
+        expect(source.state).toBe('registered');
+    });
+
+    it('rejects a handoff token for another account without creating a Device', async () => {
+        const accountSid = 'AC11111111111111111111111111111111';
+        tokenProvider.mockReset().mockResolvedValue({ token: 'token-1', identity: 'agent1', accountSid });
+        await softphone.start();
+        const source = softphone.device;
+        source.handoffCall = vi.fn();
+        const { sessionId } = await softphone.dial({ destination: CUSTOMER_NUMBER });
+        source.outgoing.open();
+        tokenProvider.mockResolvedValue({ token: 'token-2', identity: 'agent1', accountSid: 'AC22222222222222222222222222222222' });
+        const deviceCount = FakeDevice.instances.length;
+        await expect(softphone.handoffDevice(sessionId)).rejects.toThrow('different VoiceML account');
+        expect(FakeDevice.instances).toHaveLength(deviceCount);
+        expect(source.state).toBe('registered');
     });
 
     it('answers a waiting call through answerWaiting when another call is active', async () => {

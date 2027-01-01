@@ -40,6 +40,16 @@ function validateCredential(credential, identity, refreshing = false) {
     }
 }
 
+function validateHandoffCredential(credential, identity, accountSid) {
+    validateCredential(credential, identity, true);
+    if (credential.identity !== identity) {
+        throw permanentTokenError('The refreshed VoiceML access token belongs to a different agent');
+    }
+    if (accountSid && (!credential.accountSid || !sameAccount(credential.accountSid, accountSid))) {
+        throw permanentTokenError('The refreshed VoiceML access token belongs to a different VoiceML account');
+    }
+}
+
 function canRetryTokenError(error) {
     if (error?.permanent || PERMANENT_TOKEN_ERROR_CODES.has(error?.code)) {
         return false;
@@ -58,6 +68,21 @@ function sipOptions(credential, iceServers) {
     if (typeof credential?.sip?.domain === 'string' && credential.sip.domain) sip.domain = credential.sip.domain;
     if (typeof credential?.sip?.server === 'string' && /^wss:\/\//i.test(credential.sip.server)) sip.server = credential.sip.server;
     return Object.keys(sip).length > 0 ? { sip } : {};
+}
+
+function rtcDeviceOptions(credential, iceServers, { tokenRefreshMs, now, allowIncomingWhileBusy = true }) {
+    return {
+        appName: 'VoiceML Salesforce Connector',
+        appVersion: CONNECTOR_VERSION,
+        allowIncomingWhileBusy,
+        codecPreferences: ['opus', 'pcmu'],
+        logLevel: 'warn',
+        tokenRefreshMs: refreshLead(credential, tokenRefreshMs, now()),
+        // Warn before a reload or close drops a call in progress: the SDK cannot
+        // carry browser media across a page load.
+        closeProtection: true,
+        ...sipOptions(credential, iceServers),
+    };
 }
 
 function sameAccount(left, right) {
@@ -93,6 +118,9 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
     #lock = null;
     #lockPending = null;
     #accountSid = null;
+    #handoffDevices = new Map();
+    #retiredDevices = new Set();
+    #handoffTokenRefreshes = new WeakMap();
 
     constructor({
         configuration = null,
@@ -241,6 +269,9 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         if (!configuration?.identity) {
             throw new Error('A VoiceML identity is required');
         }
+        if (this.#handoffInProgress()) {
+            throw new Error('Wait for Device handoff to finish before restarting the softphone');
+        }
 
         // A committed identity is kept privately so overwriting the public
         // configuration cannot bypass the active-call/account-switch guard.
@@ -300,18 +331,10 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 iceServers = credential.iceServers;
             }
 
-            const device = new this.Device(credential.token, {
-                appName: 'VoiceML Salesforce Connector',
-                appVersion: CONNECTOR_VERSION,
-                allowIncomingWhileBusy: true,
-                codecPreferences: ['opus', 'pcmu'],
-                logLevel: 'warn',
-                tokenRefreshMs: refreshLead(credential, this.tokenRefreshMs, this.now()),
-                // Warn before a reload or close drops a call in progress: the
-                // SDK cannot carry browser media across a page load.
-                closeProtection: true,
-                ...sipOptions(credential, iceServers),
-            });
+            const device = new this.Device(credential.token, rtcDeviceOptions(credential, iceServers, {
+                tokenRefreshMs: this.tokenRefreshMs,
+                now: this.now,
+            }));
             if (generation !== this.#generation) {
                 device.destroy();
                 return false;
@@ -427,14 +450,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             }
             // Opt-in system/headset controls route through the adapter's call
             // state instead of reaching into the SDK's private Call fields.
-            try {
-                device.audio?.hardwareControls?.setHandlers?.({
-                    onToggleMute: (muted) => this.emit('hardware-mute', { muted }),
-                    onHangUp: () => this.emit('hardware-hangup'),
-                });
-            } catch {
-                // Hardware controls are optional; audio calls still work.
-            }
+            this.#setHardwareControls(device);
             committed = true;
             return true;
         } finally {
@@ -447,16 +463,27 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         }
     }
 
+    #setHardwareControls(device) {
+        try {
+            device?.audio?.hardwareControls?.setHandlers?.({
+                onToggleMute: (muted) => this.emit('hardware-mute', { muted }),
+                onHangUp: () => this.emit('hardware-hangup'),
+            });
+        } catch {
+            // Hardware controls are optional; audio calls still work.
+        }
+    }
+
     #bindDevice(device) {
         device.on('registered', () => {
-            if (this.#committedDevice !== device) return;
+            if (this.#committedDevice !== device || this.#handoffInProgress()) return;
             if (this.#activeDevice === device) {
                 this.ready = true;
                 this.emit('registered', { identity: device.identity || this.#identity });
             }
         });
         device.on('unregistered', () => {
-            if (this.#committedDevice !== device) return;
+            if (this.#committedDevice !== device || this.#handoffInProgress()) return;
             this.ready = false;
             if (this.#activeDevice === device) {
                 this.emit('unregistered', { reason: 'registration-lost' });
@@ -464,12 +491,19 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         });
         device.on('error', (error, call) => {
             if (this.#committedDevice !== device) return;
+            const record = call ? [...this.sessions.values()].find((item) => item.call === call) : null;
+            if (record?.handoffPending) {
+                record.handoffSourceError ||= error;
+                return;
+            }
             if (!canRetryTokenError(error)) {
                 this.#tokenFailures.set(device, error);
                 this.#clearTokenRetry(device);
                 this.#tokenRefreshes.delete(device);
             }
-            const record = call ? [...this.sessions.values()].find((item) => item.call === call) : null;
+            // A handed-off source dialog is no longer a Salesforce call. Its
+            // later errors must not be reported against the replacement Call.
+            if (call && !record) return;
             this.emit('error', { sessionId: record?.sessionId, error });
         });
         device.on('incoming', (call) => {
@@ -487,7 +521,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 this.emit('error', { error });
                 return;
             }
-            const record = this.#trackCall(call, 'inbound');
+            const record = this.#trackCall(call, 'inbound', device);
             this.emit('incoming', {
                 sessionId: record.sessionId,
                 accountSid: parameters.AccountSid || null,
@@ -498,12 +532,13 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             });
         });
         device.on('tokenWillExpire', () => {
-            if (this.#committedDevice === device) {
+            if (this.#committedDevice === device && !this.#handoffInProgress()) {
                 this.#refreshToken(device);
             }
         });
         device.on('destroyed', () => {
             if (this.#committedDevice !== device) return;
+            this.#destroyHandoffTargets();
             try { device.audio?.hardwareControls?.clear?.(); } catch { /* ignore teardown */ }
             this.ready = false;
             this.#committedDevice = null;
@@ -646,6 +681,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         // a registration after logout, even when they settle later.
         this.#generation += 1;
         this.ready = false;
+        this.#destroyHandoffTargets();
         const device = this.#device;
         this.#device = null;
         this.#committedDevice = null;
@@ -699,9 +735,23 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
     }
 
     async dial({ destination, callerId, vendorCallKey, additional = false }) {
-        const device = this.#committedDevice;
+        if (this.#handoffInProgress()) {
+            throw new Error('Wait for Device handoff to finish before dialing');
+        }
+        let device = this.#committedDevice;
+        if (additional) {
+            const activeDevices = new Set([...this.sessions.values()]
+                .filter((record) => !record.finished && ['open', 'connecting', 'ringing'].includes(record.call.status?.()))
+                .map((record) => record.device || this.#committedDevice));
+            if (activeDevices.size > 1) {
+                throw Object.assign(new Error('Additional calls across Device owners are not supported'), { code: 'CONTROL_UNSUPPORTED' });
+            }
+            if (activeDevices.size === 1) {
+                device = [...activeDevices][0];
+            }
+        }
         const generation = this.#generation;
-        if (!this.ready || !device) {
+        if (!this.ready || !this.#ownsDevice(device)) {
             throw new Error('VoiceML softphone is not registered');
         }
         const options = {
@@ -725,19 +775,20 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         } else {
             call = await device.connect(options);
         }
-        if (generation !== this.#generation || this.#committedDevice !== device) {
+        if (generation !== this.#generation || !this.#ownsDevice(device) || this.#handoffInProgress()) {
             call.disconnect();
             throw new Error('VoiceML session changed while the call was being set up');
         }
-        const record = this.#trackCall(call, 'outbound');
+        const record = this.#trackCall(call, 'outbound', device);
         this.#replayCurrentState(record);
         this.#emitCallStates();
         return { sessionId: record.sessionId, providerCallId: record.providerCallId };
     }
 
     async consult(sessionId, { destination, callerId, vendorCallKey }) {
-        const device = this.#committedDevice;
         const original = this.#session(sessionId);
+        const device = original.device || this.#committedDevice;
+        const generation = this.#generation;
         if (!device?.consult) {
             throw Object.assign(new Error('Consult is not supported by the RTC transport'), { code: 'CONTROL_UNSUPPORTED' });
         }
@@ -752,17 +803,303 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         if (result?.status !== 'ok' || !result.value) {
             throw Object.assign(new Error(result?.reason || 'Consult is not supported'), { code: 'CONTROL_UNSUPPORTED' });
         }
-        const record = this.#trackCall(result.value, 'outbound');
+        if (generation !== this.#generation || !this.#ownsDevice(device) || this.#handoffInProgress()) {
+            result.value.disconnect();
+            throw new Error('VoiceML session changed while the consultation was being set up');
+        }
+        const record = this.#trackCall(result.value, 'outbound', device);
         this.#replayCurrentState(record);
         this.#emitCallStates();
         return { sessionId: record.sessionId, providerCallId: record.providerCallId };
     }
 
-    #trackCall(call, direction) {
+    // Hand an open call to another Device for the same identity. Registration
+    // moves from the source to the target without ever registering both, and
+    // the adapter keeps one browser tab lock. The SDK keeps the reconnect
+    // credential inside handoffCall(); it is never added to adapter state,
+    // events, logs or browser storage.
+    async handoffDevice(sessionId) {
+        const record = this.#session(sessionId, { allowHandoff: true });
+        const device = record.device || this.#committedDevice;
+        const generation = this.#generation;
+        const sourceCall = record.call;
+        if (!this.ready || !this.#ownsDevice(device)) {
+            throw new Error('VoiceML softphone is not registered');
+        }
+        if (this.#handoffInProgress()) {
+            throw new Error('A Device handoff is already in progress');
+        }
+        if (!['open', 'reconnecting'].includes(sourceCall.status?.())) {
+            throw new Error('Only an open call can be handed off');
+        }
+        const capability = device.capabilities?.deviceHandoff;
+        if (!capability?.supported || typeof device.handoffCall !== 'function' || typeof device.unregister !== 'function') {
+            throw Object.assign(new Error(capability?.reason || 'Device handoff is not supported by the RTC transport'), { code: 'CONTROL_UNSUPPORTED' });
+        }
+
+        record.handoffPending = true;
+        record.handoffSourceError = null;
+        let target = null;
+        let adopted = false;
+        try {
+            target = await this.#createHandoffTarget(device, generation);
+            if (generation !== this.#generation || !this.#ownsDevice(device)
+                || record.call !== sourceCall || record.finished) {
+                throw new Error('VoiceML session changed during Device handoff');
+            }
+            const targetCapability = target.capabilities?.deviceHandoff;
+            if (!targetCapability?.supported || typeof target.register !== 'function') {
+                throw Object.assign(new Error(targetCapability?.reason || 'The target Device cannot take over a call'), { code: 'CONTROL_UNSUPPORTED' });
+            }
+            this.#bindDevice(target);
+            // Registration moves only after the source has given up its
+            // binding. The source Call remains open while its audio is isolated
+            // by the SDK; unregister() does not end that Call.
+            await device.unregister();
+            this.ready = false;
+            if (device.state !== 'unregistered') {
+                throw new Error('Source Device did not unregister');
+            }
+            if (generation !== this.#generation || !this.#ownsDevice(device)
+                || record.call !== sourceCall || record.finished) {
+                throw new Error('VoiceML session changed during Device handoff');
+            }
+            await target.register();
+            if (generation !== this.#generation || !this.#ownsDevice(device)
+                || record.call !== sourceCall || record.finished || target.state !== 'registered') {
+                throw new Error('VoiceML session changed during Device handoff');
+            }
+            const result = await device.handoffCall(sourceCall, target);
+            if (result?.status === 'unsupported') {
+                throw Object.assign(new Error(result.reason || 'Device handoff is not supported'), { code: 'CONTROL_UNSUPPORTED' });
+            }
+            if (result?.status !== 'ok' || !result.value) {
+                throw new Error('Device handoff did not return a call');
+            }
+            if (generation !== this.#generation || !this.#ownsDevice(device)
+                || record.call !== sourceCall || record.finished) {
+                throw new Error('VoiceML session changed during Device handoff');
+            }
+
+            // The target owns the call even if its registration drops while the
+            // takeover is in flight. Never destroy that call as a rollback.
+            this.#handoffDevices.delete(target);
+            this.#handoffTokenRefreshes.delete(target);
+            this.#committedDevice = target;
+            this.#device = target;
+            this.#activeDevice = null;
+            this.ready = false;
+            if (target.state !== 'registered' || !this.activate()) {
+                this.#activeDevice = target;
+                this.ready = false;
+                this.emit('unregistered', { reason: 'registration-lost' });
+            }
+            this.#setHardwareControls(target);
+            this.#adoptHandoff(record, sourceCall, result.value, target);
+            adopted = true;
+            this.#retireHandoffDevice(device, sourceCall);
+            return { sessionId: record.sessionId, providerCallId: record.providerCallId };
+        } catch (error) {
+            if (device.state === 'registered') {
+                this.ready = true;
+            } else if (device.state === 'unregistered') {
+                this.ready = false;
+            }
+            if (!adopted) {
+                if (target) {
+                    this.#destroyHandoffTarget(target);
+                }
+                if (device.state === 'unregistered' && generation === this.#generation && this.#ownsDevice(device)) {
+                    try {
+                        await device.register();
+                        this.ready = device.state === 'registered';
+                    } catch (rollbackError) {
+                        this.ready = false;
+                        error.rollbackErrors = [...(error.rollbackErrors || []), rollbackError];
+                        this.emit('error', { error: rollbackError });
+                    }
+                }
+            }
+            record.handoffPending = false;
+            const current = generation === this.#generation && record.call === sourceCall;
+            const sourceError = record.handoffSourceError;
+            record.handoffSourceError = null;
+            if (sourceError && current) {
+                record.failure ||= sourceError;
+                this.emit('error', { sessionId: record.sessionId, error: sourceError });
+            }
+            if (current && sourceCall.status?.() === 'closed') {
+                this.#finish(record, sourceCall);
+            }
+            throw error;
+        } finally {
+            if (!adopted) {
+                record.handoffPending = false;
+            }
+        }
+    }
+
+    #ownsDevice(device) {
+        return device === this.#committedDevice || this.#handoffDevices.has(device);
+    }
+
+    #handoffInProgress() {
+        return [...this.sessions.values()].some((record) => record.handoffPending);
+    }
+
+    async #createHandoffTarget(device, generation) {
+        const tokenProvider = this.#deviceTokenProviders.get(device) || this.tokenProvider;
+        const credential = await tokenProvider();
+        if (generation !== this.#generation || !this.#ownsDevice(device)) {
+            throw new Error('VoiceML session changed during Device handoff');
+        }
+        validateHandoffCredential(credential, this.#identity, this.#accountSid);
+        const iceServers = credential.iceServers?.length ? credential.iceServers : this.#iceServers;
+        if (credential.iceServers?.length) {
+            this.updateIceServers(credential.iceServers);
+        }
+        const target = new this.Device(credential.token, rtcDeviceOptions(credential, iceServers, {
+            tokenRefreshMs: this.tokenRefreshMs,
+            now: this.now,
+        }));
+        if (generation !== this.#generation || !this.#ownsDevice(device)) {
+            target.destroy();
+            throw new Error('VoiceML session changed during Device handoff');
+        }
+        target.audio?.digits(false);
+        this.#handoffDevices.set(target, { tokenProvider, generation });
+        this.#deviceTokenProviders.set(target, tokenProvider);
+        target.on('tokenWillExpire', () => this.#refreshHandoffToken(target, tokenProvider, generation));
+        target.on('error', (error) => {
+            if (this.#handoffDevices.has(target) && generation === this.#generation) {
+                this.emit('error', { error });
+            }
+        });
+        target.on('destroyed', () => {
+            this.#handoffDevices.delete(target);
+            this.#handoffTokenRefreshes.delete(target);
+            this.#deviceTokenProviders.delete(target);
+        });
+        return target;
+    }
+
+    #refreshHandoffToken(target, tokenProvider, generation) {
+        if (!this.#handoffDevices.has(target) || generation !== this.#generation || this.#handoffTokenRefreshes.has(target)) {
+            return;
+        }
+        const refresh = (async () => {
+            const credential = await tokenProvider();
+            if (!this.#handoffDevices.has(target) || generation !== this.#generation) {
+                return;
+            }
+            validateHandoffCredential(credential, this.#identity, this.#accountSid);
+            target.updateOptions?.({ tokenRefreshMs: refreshLead(credential, this.tokenRefreshMs, this.now()) });
+            target.updateToken?.(credential.token);
+            if (credential.iceServers?.length) {
+                this.updateIceServers(credential.iceServers);
+            }
+        })().catch((error) => {
+            if (this.#handoffDevices.has(target) && generation === this.#generation) {
+                this.emit('error', { error });
+            }
+        }).finally(() => {
+            this.#handoffTokenRefreshes.delete(target);
+        });
+        this.#handoffTokenRefreshes.set(target, refresh);
+    }
+
+    #destroyHandoffTarget(target) {
+        if (!this.#handoffDevices.has(target)) {
+            return;
+        }
+        this.#handoffDevices.delete(target);
+        this.#handoffTokenRefreshes.delete(target);
+        this.#deviceTokenProviders.delete(target);
+        try {
+            target.destroy();
+        } catch {
+            // Device teardown is best effort during an already failed handoff.
+        }
+    }
+
+    #destroyHandoffTargets() {
+        for (const record of this.sessions.values()) {
+            record.handoffPending = false;
+            record.handoffSourceError = null;
+        }
+        for (const target of [...this.#handoffDevices.keys()]) {
+            this.#destroyHandoffTarget(target);
+        }
+        for (const device of [...this.#retiredDevices]) {
+            this.#destroyRetiredDevice(device);
+        }
+    }
+
+    #retireHandoffDevice(device, call) {
+        // Keep the unregistered source alive until its isolated dialog closes;
+        // destroying it then releases the SDK's per-Device Contact lock.
+        this.#retiredDevices.add(device);
+        this.#deviceTokenProviders.delete(device);
+        this.#clearTokenRetry(device);
+        this.#tokenRefreshes.delete(device);
+        this.#tokenFailures.delete(device);
+        const cleanup = () => this.#destroyRetiredDevice(device);
+        call.on('disconnect', cleanup);
+        call.on('cancel', cleanup);
+        call.on('reject', cleanup);
+        device.on('destroyed', () => this.#retiredDevices.delete(device));
+        if (call.status?.() === 'closed') {
+            queueMicrotask(cleanup);
+        }
+    }
+
+    #destroyRetiredDevice(device) {
+        if (!this.#retiredDevices.has(device)) {
+            return;
+        }
+        this.#retiredDevices.delete(device);
+        this.#deviceTokenProviders.delete(device);
+        try { device.audio?.hardwareControls?.clear?.(); } catch { /* ignore teardown */ }
+        this.#setHardwareControls(this.#committedDevice);
+        try {
+            device.destroy();
+        } catch {
+            // The old dialog is already isolated; teardown is best effort.
+        }
+    }
+
+    #adoptHandoff(record, sourceCall, targetCall, targetDevice) {
+        const previousParameters = sourceCall.parameters || {};
+        const previousProviderCallId = record.providerCallId;
+        const previousFrom = typeof previousParameters.From === 'string' && previousParameters.From !== ''
+            ? previousParameters.From : null;
+        record.call = targetCall;
+        record.device = targetDevice;
+        record.finishPending = false;
+        record.handoffPending = false;
+        record.handoffSourceError = null;
+        this.#listenCall(record, targetCall);
+
+        const parameters = targetCall.parameters || {};
+        const providerCallId = typeof parameters.CallSid === 'string' && parameters.CallSid !== ''
+            ? parameters.CallSid : null;
+        const from = typeof parameters.From === 'string' && parameters.From !== '' ? parameters.From : null;
+        record.providerCallId = providerCallId;
+        if (providerCallId !== previousProviderCallId || from !== previousFrom) {
+            // Keep the same local session and Salesforce PhoneCall. A changed
+            // provider identity is an update of that call, not a new call.
+            this.emit('reconnected', { sessionId: record.sessionId, providerCallId, from });
+        }
+        this.#replayCurrentState(record, targetCall);
+        this.#emitCallStates();
+    }
+
+    #trackCall(call, direction, device = this.#committedDevice) {
         const sessionId = this.crypto.randomUUID();
         const record = {
             sessionId,
             call,
+            device,
             direction,
             providerCallId: null,
             established: false,
@@ -771,34 +1108,63 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             finishPending: false,
             localEnd: false,
             failure: null,
+            handoffPending: false,
+            handoffSourceError: null,
             acceptWaiters: [],
         };
         this.sessions.set(sessionId, record);
         this.#syncProviderCallId(record, false);
+        this.#listenCall(record, call);
+        return record;
+    }
 
-        call.on('ringing', () => this.#syncProviderCallId(record));
-        call.on('accept', () => this.#connected(record));
-        call.on('reconnected', () => this.#reconnected(record));
+    #listenCall(record, call) {
+        call.on('ringing', () => {
+            if (record.call === call) {
+                this.#syncProviderCallId(record);
+            }
+        });
+        call.on('accept', () => {
+            if (record.call === call) {
+                this.#connected(record, call);
+            }
+        });
+        call.on('reconnected', () => {
+            if (record.call === call) {
+                this.#reconnected(record, call);
+            }
+        });
         call.on('error', (error) => {
+            if (record.call !== call) {
+                return;
+            }
+            if (record.handoffPending) {
+                record.handoffSourceError ||= error;
+                return;
+            }
             record.failure ||= error;
             this.#syncProviderCallId(record);
-            this.emit('error', { sessionId, error });
+            this.emit('error', { sessionId: record.sessionId, error });
         });
-        call.on('disconnect', () => this.#finish(record));
-        call.on('cancel', () => this.#finish(record));
-        call.on('reject', () => this.#finish(record));
-        return record;
+        const finish = () => {
+            if (record.call === call) {
+                this.#finish(record, call);
+            }
+        };
+        call.on('disconnect', finish);
+        call.on('cancel', finish);
+        call.on('reject', finish);
     }
 
     // A fake transport or an unusually fast real answer can expose an already
     // open/closed Call as connect() returns. Normal SDK events are held until
     // listeners are attached; this covers the former without duplicating them.
-    #replayCurrentState(record) {
-        const status = record.call.status?.();
+    #replayCurrentState(record, call = record.call) {
+        const status = call.status?.();
         if (status === 'open') {
-            queueMicrotask(() => this.#connected(record));
+            queueMicrotask(() => this.#connected(record, call));
         } else if (status === 'closed') {
-            queueMicrotask(() => this.#finish(record));
+            queueMicrotask(() => this.#finish(record, call));
         }
     }
 
@@ -816,11 +1182,11 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
     // A far-end REFER adopts the same Call onto a new dialog: its CallSid may
     // be replaced (or absent for a direct extension call) and parameters.From
     // names the new party; a refused transfer restores the previous values.
-    #reconnected(record) {
-        if (record.finished || record.finishPending) {
+    #reconnected(record, call = record.call) {
+        if (record.call !== call || record.finished || record.finishPending) {
             return;
         }
-        const parameters = record.call.parameters || {};
+        const parameters = call.parameters || {};
         const providerCallId = typeof parameters.CallSid === 'string' && parameters.CallSid !== ''
             ? parameters.CallSid
             : null;
@@ -832,8 +1198,8 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         });
     }
 
-    #connected(record) {
-        if (record.finished || record.finishPending || record.connectedEmitted) {
+    #connected(record, call = record.call) {
+        if (record.call !== call || record.finished || record.finishPending || record.connectedEmitted) {
             return;
         }
         this.#syncProviderCallId(record);
@@ -847,19 +1213,23 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         this.#emitCallStates();
     }
 
-    #finish(record) {
-        if (record.finished || record.finishPending) {
+    #finish(record, call = record.call) {
+        if (record.call !== call || record.handoffPending || record.finished || record.finishPending) {
             return;
         }
         // The official SDK deliberately emits disconnect before error for local
         // media/accept failures. Defer settlement one microtask so that error is
         // recorded before accept waiters and Salesforce see the terminal event.
         record.finishPending = true;
-        queueMicrotask(() => this.#finalizeFinish(record));
+        queueMicrotask(() => this.#finalizeFinish(record, call));
     }
 
-    #finalizeFinish(record) {
-        if (record.finished) {
+    #finalizeFinish(record, call = record.call) {
+        if (record.call !== call || record.finished) {
+            return;
+        }
+        if (record.handoffPending) {
+            record.finishPending = false;
             return;
         }
         record.finishPending = false;
@@ -889,10 +1259,13 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         }
     }
 
-    #session(sessionId) {
+    #session(sessionId, { allowHandoff = false } = {}) {
         const record = this.sessions.get(sessionId);
         if (!record) {
             throw new Error('VoiceML call is no longer active');
+        }
+        if (!allowHandoff && this.#handoffInProgress()) {
+            throw new Error('Wait for Device handoff to finish before changing this call');
         }
         return record;
     }
@@ -905,7 +1278,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         const accepted = new Promise((resolve, reject) => {
             record.acceptWaiters.push({ resolve, reject });
         });
-        const device = this.#committedDevice;
+        const device = record.device || this.#committedDevice;
         const otherActive = [...this.sessions.values()].some((other) => other !== record && !other.finished
             && ['open', 'connecting', 'ringing'].includes(other.call.status?.()));
         try {
@@ -958,8 +1331,8 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
     }
 
     async swap(sessionId) {
-        const { call } = this.#session(sessionId);
-        const device = this.#committedDevice;
+        const { call, device: callDevice } = this.#session(sessionId);
+        const device = callDevice || this.#committedDevice;
         if (!device?.swapCall) {
             throw Object.assign(new Error('Call swapping is not supported by the RTC transport'), { code: 'CONTROL_UNSUPPORTED' });
         }
@@ -971,8 +1344,8 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
     }
 
     async cancelConsult(sessionId) {
-        const { call } = this.#session(sessionId);
-        const device = this.#committedDevice;
+        const { call, device: callDevice } = this.#session(sessionId);
+        const device = callDevice || this.#committedDevice;
         if (!device?.cancelConsult) {
             throw Object.assign(new Error('Cancelling a consultation is not supported by the RTC transport'), { code: 'CONTROL_UNSUPPORTED' });
         }
@@ -1025,8 +1398,8 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
     }
 
     async startVideo(sessionId) {
-        const { call } = this.#session(sessionId);
-        const meeting = this.#committedDevice?.meeting;
+        const { call, device } = this.#session(sessionId);
+        const meeting = (device || this.#committedDevice)?.meeting;
         if (!meeting?.startVideo) {
             return { status: 'unsupported', reason: 'Video is not supported by this browser or transport' };
         }
@@ -1035,7 +1408,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
 
     async stopVideo(sessionId) {
         const record = sessionId ? this.#session(sessionId) : null;
-        const meeting = this.#committedDevice?.meeting;
+        const meeting = (record?.device || this.#committedDevice)?.meeting;
         if (!meeting?.stopVideo) {
             return { status: 'unsupported', reason: 'Video is not supported by this browser or transport' };
         }
