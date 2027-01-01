@@ -2,7 +2,7 @@
 
 **Goal:** Sign one test agent into a Salesforce console, place and receive a call, and find the completed Voice Call records in Salesforce. Start with a sandbox or scratch org and dedicated test numbers. Real calls can incur charges.
 
-**Check your checkout.** The [v0.5.1 release](https://github.com/voicetel/voiceml-salesforce/tree/v0.5.1) requires the REST key at login and reads the agent file at startup. Server-managed REST keys and automatic file reload are later changes on `main`. Use `git describe --tags --always` to distinguish builds with the same package version.
+**Check your checkout.** This guide describes [v0.5.3](https://github.com/voicetel/voiceml-salesforce/tree/v0.5.3) and later, which support server-managed REST keys and reload the agent file automatically. Before upgrading from [v0.5.1](https://github.com/voicetel/voiceml-salesforce/tree/v0.5.1) or earlier, note that those builds require the REST key at login and read the agent file only at startup. Use `git describe --tags --always` to distinguish builds with the same package version.
 
 | What do you want to do? | Start here |
 | --- | --- |
