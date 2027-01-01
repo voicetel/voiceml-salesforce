@@ -546,6 +546,9 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 return false;
             }
             validateCredential(credential, this.#identity, true);
+            if (this.#accountSid && (!credential.accountSid || !sameAccount(credential.accountSid, this.#accountSid))) {
+                throw permanentTokenError('The refreshed VoiceML access token belongs to a different VoiceML account');
+            }
             device.updateOptions?.({ tokenRefreshMs: refreshLead(credential, this.tokenRefreshMs, this.now()) });
             const removeErrorListener = throwOnError
                 ? temporaryListener(device, 'error', (error) => { deviceError ||= error; })

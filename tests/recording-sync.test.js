@@ -91,6 +91,24 @@ describe('recordings are written to their Voice Call by the server', () => {
         expect(await app.locals.recordingSync.counts()).toEqual({ pending: 0, failed: 0 });
     });
 
+    it('backfills an early transcription after SID registration', async () => {
+        await recordingCallback({
+            AccountSid: sessionCredentials().accountSid,
+            CallSid: CALL_SID,
+            TranscriptionEvent: 'transcription-content',
+            TranscriptionData: JSON.stringify({ transcript: 'early transcript' }),
+            Track: 'inbound_track',
+            SequenceId: '1',
+            Timestamp: new Date().toISOString(),
+            Final: 'true',
+        });
+        await placeCall();
+        const rows = await state.all('SELECT value FROM events');
+        const events = rows.map((row) => state.open(row.value));
+        const enriched = events.find((event) => event.type === 'transcription' && event.vendorCallKey === VENDOR_CALL_KEY);
+        expect(enriched.tenant).toMatchObject({ orgId: tenant().orgId });
+    });
+
     it('retries the Salesforce write until it is accepted', async () => {
         await placeCall();
         scvClient.updateVoiceCall

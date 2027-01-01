@@ -80,6 +80,7 @@ The suite covers:
 - Sign-in allowlisting, rate limiting and session caps, server-side SCRT tenant pinning, media download disposition, grant reuse, date ordering, bounded history sync, and the maintenance sweep.
 - The state database: sealed values that reject tampering and a changed key, transactions that commit as a whole or not at all, expiry, and a connector restart at the store, bridge and HTTP level.
 - Durable callback routes (stable URL and route event log across logout and re-sign-in), failed-job retention/replay API, capability-gated multi-call controls, RTC text ingress/receipts/Salesforce reply routing, console utility bridge actions, and RTC diagnostics/video/hardware/text adapter boundaries.
+- Schema-7 database compatibility, cross-account token-refresh refusal, confirmed and retryable provider SID registration with ordered far-end updates, inbound registration after Voice Call creation, durable late-transcription backfill and fallback delivery, consistent Salesforce participant identity, and transcript deduplication. Device handoff remains disabled.
 
 These tests do **not** turn the optional SIP-domain recording helpers into browser signalling, and they do not prove that a tenant’s server-fixed TwiML application maps `From` to caller ID or that recording/transcription callbacks correlate correctly. Those remain live checks.
 

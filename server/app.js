@@ -793,6 +793,13 @@ export function createApp({
         const retained = !(event.type === 'transcription' && event.final === false);
         let recorded = null;
         await state.transaction(async () => {
+            if (event.type === 'transcription') {
+                const resolved = await recordingSync.resolveCall(session.agentKey, event.providerCallId);
+                if (resolved) {
+                    event.vendorCallKey = resolved.vendorCallKey;
+                    event.tenant = resolved.tenant;
+                }
+            }
             if (event.type === 'message') {
                 await conversationStore.upsert(streamKeyFor(session), event);
             } else if (event.type === 'message-status') {
@@ -1080,7 +1087,13 @@ export function createApp({
         if (result?.data?.voiceCallId) {
             await sessionStore.own(req.voicemlSession, VOICE_CALL, result.data.voiceCallId);
             await sessionStore.trackActiveVoiceCall(req.voicemlSession, result.data.voiceCallId, tenant);
-            await recordingSync.link(req.voicemlSession, { vendorCallKey: req.body.vendorCallKey, voiceCallId: result.data.voiceCallId, tenant });
+            const backfilled = await recordingSync.link(req.voicemlSession, { vendorCallKey: req.body.vendorCallKey, voiceCallId: result.data.voiceCallId, tenant });
+            for (const item of backfilled) {
+                const recorded = await eventHub.record({ eventStreamKey: item.streamKey }, item.event);
+                if (recorded) {
+                    eventHub.deliver({ eventStreamKey: item.streamKey }, item.event, recorded.seq);
+                }
+            }
         }
         send(res, result, 201);
     }));
@@ -1172,9 +1185,26 @@ export function createApp({
         if (!(await sessionStore.owns(req.voicemlSession, VENDOR_CALL_KEY, req.body.vendorCallKey))) {
             throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
         }
-        await sessionStore.own(req.voicemlSession, CALL_SID, req.params.callSid);
-        await recordingSync.attachCallSid(req.voicemlSession, req.body.vendorCallKey, req.params.callSid);
-        res.json({ success: true });
+        const registrationSequence = req.body.registrationSequence;
+        if (registrationSequence !== undefined && (!Number.isInteger(registrationSequence) || registrationSequence < 1)) {
+            throw new HttpError(400, 'Invalid Call SID registration sequence', { code: 'INVALID_CALL_SID_SEQUENCE' });
+        }
+        let result;
+        await state.transaction(async () => {
+            await sessionStore.own(req.voicemlSession, CALL_SID, req.params.callSid);
+            result = await recordingSync.attachCallSid(req.voicemlSession, req.body.vendorCallKey, req.params.callSid, {
+                registrationSequence: registrationSequence || null,
+                deferKick: true,
+            });
+        });
+        for (const item of result.backfilled || []) {
+            const recorded = await eventHub.record({ eventStreamKey: item.streamKey }, item.event);
+            if (recorded) {
+                eventHub.deliver({ eventStreamKey: item.streamKey }, item.event, recorded.seq);
+            }
+        }
+        recordingSync.kick();
+        res.json({ success: true, ...(result.pending ? { pending: true } : {}) });
     }));
 
     app.post('/api/voiceml/calls/:callSid/transfer', authenticate, route(async (req, res) => {

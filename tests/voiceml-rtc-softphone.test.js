@@ -647,6 +647,20 @@ describe('official VoiceML RTC softphone adapter', () => {
         expect(softphone.iceServers).toBe(initialIce);
     });
 
+    it('rejects a cross-account token refresh without replacing the current token', async () => {
+        const accountSid = 'AC11111111111111111111111111111111';
+        tokenProvider.mockReset().mockResolvedValue({ token: 'token-1', identity: 'agent1', accountSid });
+        await softphone.start();
+        const device = softphone.device;
+        tokenProvider.mockResolvedValue({ token: 'token-2', identity: 'agent1', accountSid: 'AC22222222222222222222222222222222' });
+        const errors = vi.fn();
+        softphone.on('error', errors);
+        device.emit('tokenWillExpire', device);
+        await vi.waitFor(() => expect(errors).toHaveBeenCalled());
+        expect(device.updateToken).not.toHaveBeenCalled();
+        expect(device.token).toBe('token-1');
+    });
+
     it('refreshes expiring tokens and uses new ICE servers on the next call', async () => {
         await softphone.start();
         const device = softphone.device;
