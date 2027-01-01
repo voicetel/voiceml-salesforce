@@ -164,7 +164,7 @@ export class RecordingSync {
         this.kick();
     }
 
-    async #assertSidAvailable(agentKey, callSid, key, vendorCallKey, validateOwnership = false) {
+    async #assertSidAvailable(agentKey, callSid, key, vendorCallKey, validateOwnership = false, requireAlias = false) {
         const current = await this.state.get(
             'SELECT link_key FROM call_links WHERE agent_key = ? AND call_sid = ? AND link_key <> ?',
             agentKey,
@@ -181,6 +181,9 @@ export class RecordingSync {
         );
         if (alias && (alias.link_key !== key || (validateOwnership && alias.vendor_call_key && alias.vendor_call_key !== vendorCallKey))) {
             throw new HttpError(409, 'Call SID is already bound to another Voice Call', { code: 'CALL_SID_CONFLICT' });
+        }
+        if (requireAlias && validateOwnership && (!alias || alias.vendor_call_key !== vendorCallKey)) {
+            throw new HttpError(409, 'Previous Call SID has no verified alias for this Voice Call', { code: 'CALL_SID_CONFLICT' });
         }
         if (validateOwnership) {
             const owned = await this.state.get(
@@ -257,7 +260,7 @@ export class RecordingSync {
                 if (!Number.isInteger(entry.registrationSequence) || entry.registrationSequence >= sequence) {
                     throw new HttpError(400, 'Previous Call SID registrations must precede the current registration', { code: 'INVALID_CALL_SID_SEQUENCE' });
                 }
-                await this.#assertSidAvailable(session.agentKey, entry.callSid, key, vendorCallKey, validateOwnership);
+                await this.#assertSidAvailable(session.agentKey, entry.callSid, key, vendorCallKey, validateOwnership, validateOwnership);
             }
             const expiresAt = link?.expires_at || this.now() + LINK_TTL_MS;
             for (const entry of previousRegistrations) {
