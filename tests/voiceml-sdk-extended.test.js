@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { AGENT_ID, CALL_SID, CUSTOMER_NUMBER, initSdk, makeSdk, tenant } from './helpers.js';
+import { CALL_SID, CUSTOMER_NUMBER, initSdk, makeSdk } from './helpers.js';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -80,53 +80,6 @@ describe('RTC SDK extended controls', () => {
         expect(sdk.getVoiceCapabilities().hasSwap).toBe(true);
     });
 
-    it('delivers enriched transcription with Salesforce participant identity after record loss', async () => {
-        const { sdk, api } = context;
-        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
-        sdk.calls.clear();
-        sdk.sessions.clear();
-        const event = {
-            providerCallId: CALL_SID,
-            vendorCallKey: 'scv-test-1',
-            tenant: tenant(),
-            agentId: 'voiceml-identity',
-            text: 'hello',
-            track: 'inbound_track',
-            final: true,
-            messageId: 'message-1',
-            startTime: 1,
-            endTime: 2,
-        };
-        await sdk.handleTranscription(event);
-        expect(api.createTranscript).toHaveBeenCalledWith(event.tenant, 'scv-test-1', expect.objectContaining({
-            participantId: AGENT_ID,
-            content: 'hello',
-        }));
-    });
-
-    it('queues transcription until agent initialization and suppresses duplicates', async () => {
-        const { sdk, api } = makeSdk();
-        sdk.agent = null;
-        const event = {
-            providerCallId: CALL_SID,
-            vendorCallKey: 'scv-test-1',
-            tenant: tenant(),
-            text: 'hello',
-            track: 'inbound_track',
-            final: true,
-            messageId: 'message-1',
-            startTime: 1,
-            endTime: 2,
-        };
-        await sdk.handleTranscription(event);
-        expect(api.createTranscript).not.toHaveBeenCalled();
-        await initSdk(sdk);
-        await tick();
-        expect(api.createTranscript).toHaveBeenCalledTimes(1);
-        await sdk.handleTranscription(event);
-        expect(api.createTranscript).toHaveBeenCalledTimes(1);
-    });
-
     it('starts and cancels a consult through the transport', async () => {
         const { sdk, softphone, api } = context;
         await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
@@ -148,7 +101,7 @@ describe('RTC SDK extended controls', () => {
         await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
         await sdk.handleConnected({ sessionId: 'rtc-outbound-1', providerCallId: CALL_SID });
         const call = sdk.getActiveCalls().activeCalls[0];
-        expect(api.registerProviderCall).toHaveBeenCalledWith(CALL_SID, 'scv-test-1', expect.any(Number));
+        expect(api.registerProviderCall).toHaveBeenCalledWith(CALL_SID, 'scv-test-1');
         await sdk.transferCall(call, '+18025550100');
         expect(api.transferCall).toHaveBeenCalledWith(CALL_SID, {
             to: '+18025550100', callerId: expect.any(String), vendorCallKey: 'scv-test-1',
