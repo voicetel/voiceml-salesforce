@@ -31,13 +31,6 @@ import { DEVICE_ACTIVE_ELSEWHERE } from './softphone/tab-lock.js';
 
 const TERMINAL_REASON = 'ended';
 
-let lastRegistrationSequence = 0;
-
-function nextRegistrationSequence() {
-    lastRegistrationSequence = Math.max(Date.now(), lastRegistrationSequence + 1);
-    return lastRegistrationSequence;
-}
-
 function recordingSidFromUrl(value) {
     if (!value) {
         return null;
@@ -86,8 +79,6 @@ export class VoiceMLSdk {
         this.orphanCleanupTimeoutMs = orphanCleanupTimeoutMs;
         this.calls = new Map();
         this.sessions = new Map();
-        this.pendingTranscripts = new Map();
-        this.transcriptMessageIds = new Set();
         this.callCenterConfig = {};
         this.agentStatus = Constants.AGENT_STATUS.OFFLINE;
         this.agentConfig = {
@@ -100,7 +91,7 @@ export class VoiceMLSdk {
             softphone.on('incoming', (event) => this.#runEvent(() => this.handleIncoming(event))),
             softphone.on('connected', (event) => this.#runEvent(() => this.handleConnected(event))),
             softphone.on('identified', (event) => this.handleIdentified(event)),
-            softphone.on('reconnected', (event) => this.#runEvent(() => this.handleReconnected(event))),
+            softphone.on('reconnected', (event) => this.handleReconnected(event)),
             softphone.on('ended', (event) => this.#runEvent(() => this.handleEnded(event))),
             softphone.on('transcription', (event) => this.#runEvent(() => this.handleTranscription(event))),
             softphone.on('recording', (event) => this.#runEvent(() => this.handleRecording(event))),
@@ -344,7 +335,6 @@ export class VoiceMLSdk {
                 }
                 await this.#refreshIceServers();
                 this.agentStatus = Constants.AGENT_STATUS.ONLINE;
-                this.#flushPendingTranscripts();
                 return new InitResult({});
             } catch (error) {
                 if (generation !== this.#authGeneration) {
@@ -401,7 +391,6 @@ export class VoiceMLSdk {
             }
             await this.#refreshIceServers();
             this.agentStatus = Constants.AGENT_STATUS.ONLINE;
-            this.#flushPendingTranscripts();
             this.#emit({
                 eventType: Constants.SHARED_EVENT_TYPE.LOGIN_RESULT,
                 payload: new GenericResult({ success: true }),
@@ -633,17 +622,6 @@ export class VoiceMLSdk {
             callId,
             sessionId: null,
             providerCallId: providerCallId || null,
-            providerCallIds: new Set(providerCallId ? [providerCallId] : []),
-            originalProviderCallId: providerCallId || null,
-            originalFrom: phoneCall.phoneNumber,
-            refusalPending: false,
-            providerRegisteredSequence: 0,
-            providerRegistrationSequence: 0,
-            providerRegistrationPending: false,
-            providerRegistrationSid: null,
-            providerRegistration: Promise.resolve(),
-            reconnectedQueue: Promise.resolve(),
-            reconnectedGeneration: 0,
             startedAt: this.now(),
             answeredAt: null,
             endedAt: null,
@@ -688,61 +666,30 @@ export class VoiceMLSdk {
             }
         }
         if (event.providerCallId) {
-            return [...this.calls.values()].find((record) => record.providerCallId === event.providerCallId
-                || record.providerCallIds?.has(event.providerCallId)) || null;
+            return [...this.calls.values()].find((record) => record.providerCallId === event.providerCallId) || null;
         }
         return null;
     }
 
-    #bindSession(record, sessionId, providerCallId, { register = true } = {}) {
+    #bindSession(record, sessionId, providerCallId) {
         if (sessionId) {
             record.sessionId = sessionId;
             this.sessions.set(sessionId, record.callId);
         }
         if (providerCallId) {
             record.providerCallId = providerCallId;
-            record.providerCallIds.add(providerCallId);
-            if (register) {
-                this.#registerProviderCall(record);
-            }
+            this.#registerProviderCall(record);
         }
     }
 
-    #registerProviderCall(record, callSid = record.providerCallId, generation = null) {
-        if (!callSid || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
-            return record.providerRegistration || Promise.resolve();
+    #registerProviderCall(record) {
+        if (!record.providerCallId || record.providerRegistered === record.providerCallId
+            || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
+            return;
         }
-        if (record.providerRegistrationPending && record.providerRegistrationSid === callSid) {
-            return record.providerRegistration;
-        }
-        if (!record.providerRegistrationPending && record.providerRegistered === callSid && record.providerCallId === callSid) {
-            return record.providerRegistration || Promise.resolve();
-        }
-        const sequence = nextRegistrationSequence();
-        record.providerRegistrationSequence = sequence;
-        record.providerRegistrationPending = true;
-        record.providerRegistrationSid = callSid;
-        const previous = record.providerRegistration || Promise.resolve();
-        const registration = previous.catch(() => {}).then(async () => {
-            if (record.providerRegistered === callSid && record.providerRegisteredSequence >= sequence) {
-                return;
-            }
-            if (generation !== null && record.reconnectedGeneration !== generation) {
-                return;
-            }
-            await this.api.registerProviderCall?.(callSid, record.callId, sequence);
-            // Only a confirmed response makes this SID registered. A failure
-            // leaves it retryable by a later identification or callback.
-            record.providerRegistered = callSid;
-            record.providerRegisteredSequence = sequence;
-        }).finally(() => {
-            if (record.providerRegistrationSid === callSid && record.providerRegistrationSequence === sequence) {
-                record.providerRegistrationPending = false;
-                record.providerRegistrationSid = null;
-            }
-        });
-        record.providerRegistration = registration.catch((error) => this.reportError(error));
-        return record.providerRegistration;
+        record.providerRegistered = record.providerCallId;
+        Promise.resolve(this.api.registerProviderCall?.(record.providerCallId, record.callId))
+            .catch((error) => this.reportError(error));
     }
 
     #voiceCallPayload(record, initiationMethod) {
@@ -857,7 +804,7 @@ export class VoiceMLSdk {
         }
         const record = this.#newRecord(Constants.CALL_TYPE.INBOUND, event.from, event.providerCallId, event.additionalFields);
         record.accountSid = event.accountSid || null;
-        this.#bindSession(record, event.sessionId, event.providerCallId, { register: false });
+        this.#bindSession(record, event.sessionId, event.providerCallId);
         try {
             // The backend refuses a Voice Call for a leg of another account.
             const payload = {
@@ -866,9 +813,6 @@ export class VoiceMLSdk {
             };
             const voiceCall = this.tenant ? await this.api.createVoiceCall(this.tenant, payload) : null;
             record.phoneCall.callAttributes.voiceCallId = voiceCall?.voiceCallId;
-            if (record.phoneCall.state !== Constants.CALL_STATE.ENDED) {
-                this.#registerProviderCall(record);
-            }
             if (record.phoneCall.state === Constants.CALL_STATE.ENDED) {
                 // The caller can cancel while SCRT creation is in flight. The
                 // first finalization had no VoiceCall ID yet; now that it exists,
@@ -903,9 +847,6 @@ export class VoiceMLSdk {
     #markConnected(record, providerCallId) {
         if (providerCallId) {
             record.providerCallId = providerCallId;
-            record.providerCallIds.add(providerCallId);
-            record.originalProviderCallId = providerCallId;
-            record.originalFrom = record.phoneCall.phoneNumber;
         }
         record.answeredAt ||= this.now();
         record.phoneCall.state = Constants.CALL_STATE.CONNECTED;
@@ -927,65 +868,31 @@ export class VoiceMLSdk {
     handleReconnected(event = {}) {
         const record = this.#recordBySession(event.sessionId);
         if (!record || record.phoneCall.state === Constants.CALL_STATE.ENDED) {
-            return Promise.resolve();
+            return;
         }
-        const generation = ++record.reconnectedGeneration;
-        const run = async () => {
-            const providerCallId = typeof event.providerCallId === 'string' && event.providerCallId !== ''
-                ? event.providerCallId
-                : null;
-            const from = typeof event.from === 'string' ? event.from.trim() : '';
-            const providerChanged = event.providerCallId !== undefined && record.providerCallId !== providerCallId;
-            const partyChanged = from !== '' && from !== record.phoneCall.phoneNumber;
-            const matchesOriginal = record.refusalPending
-                && record.originalProviderCallId === providerCallId
-                && (from === record.originalFrom || (!from && !record.originalFrom));
-            if (matchesOriginal) {
-                const changed = record.providerCallId !== providerCallId || record.phoneCall.phoneNumber !== from;
-                record.providerCallId = record.originalProviderCallId;
-                record.refusalPending = false;
-                if (changed) {
-                    updatePhoneCallParty(record.phoneCall, {
-                        phoneNumber: record.originalFrom,
-                        providerCallId: record.originalProviderCallId,
-                    });
-                }
-                if (providerCallId) {
-                    // If the replacement registration already completed, restore
-                    // the original SID silently. If it was still pending, the
-                    // generation check above cancels it and this is a no-op.
-                    await this.#registerProviderCall(record, providerCallId, generation);
-                }
-                return;
-            }
-            if (!providerChanged && !partyChanged) {
-                return;
-            }
-            if (providerChanged) {
-                record.providerCallId = providerCallId;
-                record.providerCallIds.add(providerCallId);
-            }
+        const providerCallId = typeof event.providerCallId === 'string' && event.providerCallId !== ''
+            ? event.providerCallId
+            : null;
+        const providerChanged = event.providerCallId !== undefined && record.providerCallId !== providerCallId;
+        if (providerChanged) {
+            record.providerCallId = providerCallId;
             if (providerCallId) {
-                await this.#registerProviderCall(record, providerCallId, generation);
+                this.#registerProviderCall(record);
             }
-            if (record.reconnectedGeneration !== generation || record.providerCallId !== providerCallId) {
-                return;
-            }
-            record.originalProviderCallId = providerCallId;
-            record.originalFrom = from || record.phoneCall.phoneNumber;
-            record.refusalPending = false;
-            updatePhoneCallParty(record.phoneCall, {
-                phoneNumber: partyChanged ? from : record.phoneCall.phoneNumber,
-                providerCallId: providerCallId ?? record.providerCallId,
-            });
-            this.#emit({
-                eventType: Constants.VOICE_EVENT_TYPE.CALL_UPDATED,
-                payload: new CallResult({ call: record.phoneCall }),
-            });
-        };
-        const result = record.reconnectedQueue.then(run, run);
-        record.reconnectedQueue = result.catch(() => {});
-        return result;
+        }
+        const from = typeof event.from === 'string' ? event.from.trim() : '';
+        const partyChanged = from !== '' && from !== record.phoneCall.phoneNumber;
+        if (!providerChanged && !partyChanged) {
+            return;
+        }
+        updatePhoneCallParty(record.phoneCall, {
+            phoneNumber: partyChanged ? from : record.phoneCall.phoneNumber,
+            providerCallId: providerCallId ?? record.providerCallId,
+        });
+        this.#emit({
+            eventType: Constants.VOICE_EVENT_TYPE.CALL_UPDATED,
+            payload: new CallResult({ call: record.phoneCall }),
+        });
     }
 
     async handleConnected(event) {
@@ -994,7 +901,6 @@ export class VoiceMLSdk {
             return;
         }
         this.#markConnected(record, event.providerCallId);
-        record.refusalPending = false;
         if (record.suppressNextConnected) {
             record.suppressNextConnected = false;
             return;
@@ -1366,33 +1272,9 @@ export class VoiceMLSdk {
         });
     }
 
-    #flushPendingTranscripts() {
-        const pending = [...this.pendingTranscripts.values()];
-        this.pendingTranscripts.clear();
-        for (const event of pending) {
-            this.handleTranscription(event).catch((error) => this.reportError(error));
-        }
-    }
-
     async handleTranscription(event) {
-        if (!event.text?.trim()) {
-            return;
-        }
-        const messageId = event.messageId || `${event.providerCallId || 'call'}:${event.startTime || this.now().getTime()}`;
-        if (!this.agent) {
-            this.pendingTranscripts.set(messageId, event);
-            if (this.pendingTranscripts.size > 100) {
-                this.pendingTranscripts.delete(this.pendingTranscripts.keys().next().value);
-            }
-            return;
-        }
         const record = this.#recordByEvent(event);
-        const vendorCallKey = record?.callId || event.vendorCallKey;
-        const tenant = record ? (this.tenant || event.tenant) : event.tenant;
-        if (!vendorCallKey || !tenant) {
-            return;
-        }
-        if (this.transcriptMessageIds.has(messageId)) {
+        if (!record || !event.text?.trim() || !this.tenant) {
             return;
         }
         // Events are matched on the agent's own call leg (its Call SID), and a
@@ -1400,29 +1282,21 @@ export class VoiceMLSdk {
         // receives from the leg's participant, which is the agent.
         const senderType = event.senderType || (event.track === 'inbound_track' ? 'HUMAN_AGENT' : 'END_USER');
         const transcript = {
-            messageId,
+            messageId: event.messageId || `${record.callId}:${event.startTime || this.now().getTime()}`,
             content: event.text.trim(),
             senderType,
-            participantId: senderType === 'HUMAN_AGENT' ? this.agent.id : `${vendorCallKey}END_USER`,
+            participantId: senderType === 'HUMAN_AGENT' ? this.agent.id : `${record.callId}END_USER`,
             startTime: event.startTime || this.now().getTime(),
             endTime: event.endTime || this.now().getTime(),
         };
         if (event.final === false) {
-            await this.api.sendRealtimeTranscript(tenant, vendorCallKey, [transcript]);
+            await this.api.sendRealtimeTranscript(this.tenant, record.callId, [transcript]);
         } else {
-            await this.api.createTranscript(tenant, vendorCallKey, transcript);
-        }
-        this.transcriptMessageIds.add(messageId);
-        if (this.transcriptMessageIds.size > 1000) {
-            this.transcriptMessageIds.delete(this.transcriptMessageIds.values().next().value);
+            await this.api.createTranscript(this.tenant, record.callId, transcript);
         }
     }
 
     handleSoftphoneError(event = {}) {
-        const record = this.#recordByEvent(event);
-        if (record) {
-            record.refusalPending = true;
-        }
         const error = event.error instanceof Error ? event.error : new ConnectorError(event.message || 'WebRTC softphone error');
         this.reportError(error);
     }
