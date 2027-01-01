@@ -328,6 +328,7 @@ export class SessionStore {
                 await this.state.run('DELETE FROM callback_routes WHERE agent_key = ?', agentKey);
             }
             await this.state.run('DELETE FROM active_voice_calls WHERE agent_key = ?', agentKey);
+            await this.state.run('DELETE FROM call_sid_aliases WHERE agent_key = ?', agentKey);
             await this.state.run('DELETE FROM call_links WHERE agent_key = ?', agentKey);
             await this.state.run('DELETE FROM recording_jobs WHERE agent_key = ?', agentKey);
             await this.state.run('DELETE FROM outbound_replies WHERE agent_key = ?', agentKey);

@@ -1169,11 +1169,18 @@ export function createApp({
     app.post('/api/voiceml/calls/:callSid/register', authenticate, route(async (req, res) => {
         requireSid(req.params.callSid, 'CA');
         requireFields(req.body, ['vendorCallKey']);
+        const previousCallSids = req.body.previousCallSids || [];
+        if (!Array.isArray(previousCallSids) || previousCallSids.length > 20) {
+            throw new HttpError(400, 'Invalid previous Call SID aliases', { code: 'INVALID_CALL_SID_ALIAS' });
+        }
+        for (const previousCallSid of previousCallSids) {
+            requireSid(previousCallSid, 'CA');
+        }
         if (!(await sessionStore.owns(req.voicemlSession, VENDOR_CALL_KEY, req.body.vendorCallKey))) {
             throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
         }
         await sessionStore.own(req.voicemlSession, CALL_SID, req.params.callSid);
-        await recordingSync.attachCallSid(req.voicemlSession, req.body.vendorCallKey, req.params.callSid);
+        await recordingSync.attachCallSid(req.voicemlSession, req.body.vendorCallKey, req.params.callSid, previousCallSids);
         res.json({ success: true });
     }));
 

@@ -197,6 +197,7 @@ describe('VoiceML SDK call lifecycle', () => {
 
         const nextSid = 'CA' + 'c'.repeat(32);
         softphone.emit('reconnected', { sessionId: 'rtc-inbound-1', providerCallId: nextSid, from: 'client:carol' });
+        await viWait();
 
         expect(record.providerCallId).toBe(nextSid);
         expect(record.providerRegistered).toBe(nextSid);
@@ -234,6 +235,7 @@ describe('VoiceML SDK call lifecycle', () => {
 
         const nextSid = 'CA' + 'd'.repeat(32);
         softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: nextSid, from: '+18025550177' });
+        await viWait();
         expect(record.providerCallId).toBe(nextSid);
         expect(call.phoneNumber).toBe('+18025550177');
         expect(call.toContact).toMatchObject({ id: nextSid, phoneNumber: '+18025550177' });
@@ -253,6 +255,7 @@ describe('VoiceML SDK call lifecycle', () => {
         api.registerProviderCall.mockClear();
 
         softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: CALL_SID, from: CUSTOMER_NUMBER });
+        await viWait();
         expect(record.providerCallId).toBe(CALL_SID);
         expect(call.phoneNumber).toBe(CUSTOMER_NUMBER);
         expect(call.toContact.phoneNumber).toBe(CUSTOMER_NUMBER);

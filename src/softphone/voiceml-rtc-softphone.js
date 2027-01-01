@@ -341,18 +341,9 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             }
             this.#deviceTokenProviders.set(device, tokenProvider);
             this.#device = device;
-            // Register the text handler before register() so texts queued by the
-            // platform arrive after a reconnect. A handler that rejects leaves
-            // the text with the platform for redelivery.
-            if (device.messages?.isSupported) {
-                if (this.textMessageHandler) {
-                    device.messages.setHandler((message) => this.textMessageHandler(message));
-                }
-                device.messages.on?.('receipt', (receipt) => this.emit('text-receipt', receipt));
-            }
-            // Salesforce's own dialpad plays DTMF tones. The SDK still sends the
-            // digits; only its duplicate local tones are disabled.
-            device.audio?.digits(false);
+            // Register text and audio handlers before register() so queued work
+            // and receipts continue through the same adapter after handoff.
+            this.#configureDevice(device);
 
             const abandon = () => {
                 const current = this.#device === device;
@@ -461,6 +452,16 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 this.#releaseLock();
             }
         }
+    }
+
+    #configureDevice(device) {
+        if (device.messages?.isSupported) {
+            if (this.textMessageHandler) {
+                device.messages.setHandler((message) => this.textMessageHandler(message));
+            }
+            device.messages.on?.('receipt', (receipt) => this.emit('text-receipt', receipt));
+        }
+        device.audio?.digits(false);
     }
 
     #setHardwareControls(device) {
@@ -832,6 +833,18 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
         if (!['open', 'reconnecting'].includes(sourceCall.status?.())) {
             throw new Error('Only an open call can be handed off');
         }
+        const otherSession = [...this.sessions.values()].some((other) => other !== record && !other.finished
+            && (other.device || this.#committedDevice) === device);
+        const otherCall = (device.calls || []).some((call) => call !== sourceCall && call.status?.() !== 'closed');
+        if (otherSession || otherCall) {
+            throw Object.assign(new Error('Device handoff requires a single active call on the source Device'), { code: 'CONTROL_UNSUPPORTED' });
+        }
+        // handoffCall() has no per-call options parameter. The target receives
+        // the current ICE list at construction, but a selected microphone cannot
+        // be carried safely without silently changing the agent's audio setup.
+        if (this.microphoneDeviceId) {
+            throw Object.assign(new Error('Device handoff is unavailable with a selected microphone'), { code: 'CONTROL_UNSUPPORTED' });
+        }
         const capability = device.capabilities?.deviceHandoff;
         if (!capability?.supported || typeof device.handoffCall !== 'function' || typeof device.unregister !== 'function') {
             throw Object.assign(new Error(capability?.reason || 'Device handoff is not supported by the RTC transport'), { code: 'CONTROL_UNSUPPORTED' });
@@ -881,6 +894,15 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 throw new Error('VoiceML session changed during Device handoff');
             }
 
+            // Let an in-flight refresh finish while the target is still tracked,
+            // then commit. A failed refresh is retried through the committed
+            // Device's normal token-refresh path instead of being discarded.
+            const pendingRefresh = this.#handoffTokenRefreshes.get(target);
+            const refreshSucceeded = pendingRefresh ? await pendingRefresh : true;
+            if (generation !== this.#generation || !this.#ownsDevice(device)
+                || record.call !== sourceCall || record.finished) {
+                throw new Error('VoiceML session changed during Device handoff');
+            }
             // The target owns the call even if its registration drops while the
             // takeover is in flight. Never destroy that call as a rollback.
             this.#handoffDevices.delete(target);
@@ -895,11 +917,15 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 this.emit('unregistered', { reason: 'registration-lost' });
             }
             this.#setHardwareControls(target);
+            if (!refreshSucceeded) {
+                this.#refreshToken(target);
+            }
             this.#adoptHandoff(record, sourceCall, result.value, target);
             adopted = true;
             this.#retireHandoffDevice(device, sourceCall);
             return { sessionId: record.sessionId, providerCallId: record.providerCallId };
         } catch (error) {
+            let restoredRegistration = false;
             if (device.state === 'registered') {
                 this.ready = true;
             } else if (device.state === 'unregistered') {
@@ -913,6 +939,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                     try {
                         await device.register();
                         this.ready = device.state === 'registered';
+                        restoredRegistration = this.ready && this.#activeDevice === device;
                     } catch (rollbackError) {
                         this.ready = false;
                         error.rollbackErrors = [...(error.rollbackErrors || []), rollbackError];
@@ -921,6 +948,9 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
                 }
             }
             record.handoffPending = false;
+            if (restoredRegistration) {
+                this.emit('registered', { identity: device.identity || this.#identity });
+            }
             const current = generation === this.#generation && record.call === sourceCall;
             const sourceError = record.handoffSourceError;
             record.handoffSourceError = null;
@@ -966,7 +996,7 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             target.destroy();
             throw new Error('VoiceML session changed during Device handoff');
         }
-        target.audio?.digits(false);
+        this.#configureDevice(target);
         this.#handoffDevices.set(target, { tokenProvider, generation });
         this.#deviceTokenProviders.set(target, tokenProvider);
         target.on('tokenWillExpire', () => this.#refreshHandoffToken(target, tokenProvider, generation));
@@ -985,12 +1015,12 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
 
     #refreshHandoffToken(target, tokenProvider, generation) {
         if (!this.#handoffDevices.has(target) || generation !== this.#generation || this.#handoffTokenRefreshes.has(target)) {
-            return;
+            return Promise.resolve(false);
         }
         const refresh = (async () => {
             const credential = await tokenProvider();
             if (!this.#handoffDevices.has(target) || generation !== this.#generation) {
-                return;
+                return false;
             }
             validateHandoffCredential(credential, this.#identity, this.#accountSid);
             target.updateOptions?.({ tokenRefreshMs: refreshLead(credential, this.tokenRefreshMs, this.now()) });
@@ -998,14 +1028,17 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
             if (credential.iceServers?.length) {
                 this.updateIceServers(credential.iceServers);
             }
+            return true;
         })().catch((error) => {
             if (this.#handoffDevices.has(target) && generation === this.#generation) {
                 this.emit('error', { error });
             }
+            return false;
         }).finally(() => {
             this.#handoffTokenRefreshes.delete(target);
         });
         this.#handoffTokenRefreshes.set(target, refresh);
+        return refresh;
     }
 
     #destroyHandoffTarget(target) {
@@ -1443,6 +1476,14 @@ export class VoiceMLRtcSoftphone extends EventEmitter {
     async getRtcCapabilities() {
         return {
             ...this.capabilities,
+            // The internal flow is synthetic-only until the paired-device live
+            // checks are recorded. Do not advertise it as an available agent
+            // capability through RTC state or the console utility.
+            deviceHandoff: false,
+            reasons: {
+                ...this.capabilities.reasons,
+                deviceHandoff: 'Live Salesforce/VoiceML verification is required before agent-facing enablement',
+            },
             meeting: this.meetingCapabilities,
             hardwareControls: this.#committedDevice?.audio?.hardwareControls?.capabilities || {},
             audio: this.#committedDevice?.audio?.capabilities || {},

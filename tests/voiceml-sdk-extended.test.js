@@ -1,6 +1,6 @@
 import { Constants } from '@salesforce/scv-connector-base';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { CALL_SID, CUSTOMER_NUMBER, initSdk, makeSdk } from './helpers.js';
+import { CALL_SID, CUSTOMER_NUMBER, initSdk, makeSdk, RECORDING_SID } from './helpers.js';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -103,6 +103,7 @@ describe('RTC SDK extended controls', () => {
         expect(api.registerProviderCall).toHaveBeenCalledWith(nextSid, 'scv-test-1');
         expect(connectedEvents()).toBe(connectedBefore);
         expect(publish.mock.calls.filter(([event]) => event.eventType === Constants.VOICE_EVENT_TYPE.CALL_UPDATED)).toHaveLength(1);
+        expect((await sdk.getRtcCapabilities()).deviceHandoff).toBe(false);
     });
 
     it('gates internal Device handoff on the provider capability', async () => {
@@ -113,6 +114,72 @@ describe('RTC SDK extended controls', () => {
         softphone.capabilities.deviceHandoff = false;
         await expect(sdk.handoffDevice(call)).rejects.toMatchObject({ type: 'CAN_NOT_SWAP_PARTICIPANTS' });
         expect(softphone.handoffDevice).not.toHaveBeenCalled();
+    });
+
+    it('serializes provider SID registration and resolves old SID callbacks', async () => {
+        const { sdk, softphone, api } = context;
+        const first = Promise.withResolvers();
+        api.registerProviderCall.mockImplementation((sid) => sid === CALL_SID ? first.promise : Promise.resolve());
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        const record = sdk.calls.get('scv-test-1');
+        const nextSid = `CA${'e'.repeat(32)}`;
+        softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: nextSid, from: CUSTOMER_NUMBER });
+        await Promise.resolve();
+        expect(api.registerProviderCall).toHaveBeenCalledTimes(1);
+        first.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(api.registerProviderCall).toHaveBeenCalledWith(nextSid, 'scv-test-1');
+        expect(record.providerRegistered).toBe(nextSid);
+        expect(record.providerCallIds.has(CALL_SID)).toBe(true);
+
+        api.updateVoiceCall.mockClear();
+        softphone.emit('recording', { providerCallId: CALL_SID, recordingSid: RECORDING_SID, duration: 3 });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(api.updateVoiceCall).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.anything(),
+            expect.objectContaining({ recordingLocation: expect.stringContaining(RECORDING_SID) }),
+        );
+    });
+
+    it('does not publish a stale SID update after a newer reconnect', async () => {
+        const { sdk, softphone, api, publish } = context;
+        const first = Promise.withResolvers();
+        api.registerProviderCall.mockImplementation((sid) => sid === CALL_SID ? first.promise : Promise.resolve());
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        const nextSid = `CA${'f'.repeat(32)}`;
+        const newestSid = `CA${'0'.repeat(32)}`;
+        softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: nextSid, from: CUSTOMER_NUMBER });
+        softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: newestSid, from: CUSTOMER_NUMBER });
+        first.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const updates = publish.mock.calls.filter(([event]) => event.eventType === Constants.VOICE_EVENT_TYPE.CALL_UPDATED);
+        expect(updates).toHaveLength(1);
+        expect(updates[0][0].payload.call.contact.id).toBe(newestSid);
+    });
+
+    it('retries a failed provider SID registration on a later identification', async () => {
+        const { sdk, softphone, api } = context;
+        api.registerProviderCall.mockRejectedValueOnce(new Error('temporary registration failure'));
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const record = sdk.calls.get('scv-test-1');
+        expect(record.providerRegistered).not.toBe(CALL_SID);
+        softphone.emit('identified', { sessionId: 'rtc-outbound-1', providerCallId: CALL_SID });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(api.registerProviderCall).toHaveBeenCalledTimes(2);
+        expect(record.providerRegistered).toBe(CALL_SID);
+    });
+
+    it('sends unconfirmed prior SIDs as aliases with a replacement registration', async () => {
+        const { sdk, softphone, api } = context;
+        api.registerProviderCall.mockRejectedValueOnce(new Error('first registration failed'));
+        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const nextSid = `CA${'1'.repeat(32)}`;
+        softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: nextSid, from: CUSTOMER_NUMBER });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(api.registerProviderCall).toHaveBeenLastCalledWith(nextSid, 'scv-test-1', [CALL_SID]);
     });
 
     it('starts and cancels a consult through the transport', async () => {
