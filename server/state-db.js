@@ -263,6 +263,25 @@ const MIGRATIONS = [`
 `, `
     -- Replay progress is per browser session, not per agent route.
     ALTER TABLE sessions ADD COLUMN delivered_seq INTEGER;
+`, `
+    -- A Device handoff or far-end transfer can replace the provider Call SID.
+    -- Keep prior SIDs as aliases of the same Voice Call so late recording and
+    -- transcription callbacks remain correlated after repeated changes.
+    CREATE TABLE call_sid_aliases (
+        agent_key           TEXT NOT NULL,
+        call_sid            TEXT NOT NULL,
+        link_key            TEXT NOT NULL,
+        registration_sequence INTEGER NOT NULL,
+        vendor_call_key     TEXT,
+        created_at          INTEGER NOT NULL,
+        expires_at          INTEGER NOT NULL,
+        PRIMARY KEY (agent_key, call_sid)
+    );
+    CREATE INDEX call_sid_aliases_link ON call_sid_aliases (link_key);
+    CREATE INDEX call_sid_aliases_sequence ON call_sid_aliases (link_key, registration_sequence);
+    CREATE INDEX call_sid_aliases_expiry ON call_sid_aliases (expires_at);
+    ALTER TABLE call_links ADD COLUMN registration_sequence INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE call_links ADD COLUMN vendor_call_key TEXT;
 `];
 
 // A sealed value is a version, a fresh 96-bit IV, and AES-256-GCM over JSON.
@@ -512,6 +531,7 @@ export class StateDatabase {
             counts.rtcMessages = (await this.run('DELETE FROM rtc_messages WHERE expires_at <= ?', now)).changes;
             counts.activeVoiceCalls = (await this.run('DELETE FROM active_voice_calls WHERE expires_at <= ?', now)).changes;
             counts.callLinks = (await this.run('DELETE FROM call_links WHERE expires_at <= ?', now)).changes;
+            counts.callSidAliases = (await this.run('DELETE FROM call_sid_aliases WHERE expires_at <= ? OR link_key NOT IN (SELECT link_key FROM call_links)', now)).changes;
             counts.recordingJobs = (await this.run('DELETE FROM recording_jobs WHERE expires_at <= ?', now)).changes;
             counts.outboundReplies = (await this.run('DELETE FROM outbound_replies WHERE expires_at <= ?', now)).changes;
         });

@@ -793,6 +793,14 @@ export function createApp({
         const retained = !(event.type === 'transcription' && event.final === false);
         let recorded = null;
         await state.transaction(async () => {
+            if (event.type === 'transcription') {
+                const resolved = await recordingSync.resolveCall(session.agentKey, event.providerCallId);
+                if (resolved) {
+                    event.vendorCallKey = resolved.vendorCallKey;
+                    event.tenant = resolved.tenant;
+                    event.agentId = session.identity;
+                }
+            }
             if (event.type === 'message') {
                 await conversationStore.upsert(streamKeyFor(session), event);
             } else if (event.type === 'message-status') {
@@ -1169,12 +1177,33 @@ export function createApp({
     app.post('/api/voiceml/calls/:callSid/register', authenticate, route(async (req, res) => {
         requireSid(req.params.callSid, 'CA');
         requireFields(req.body, ['vendorCallKey']);
+        const previousRegistrations = req.body.previousRegistrations || [];
+        if (!Array.isArray(previousRegistrations) || previousRegistrations.length > 20) {
+            throw new HttpError(400, 'Invalid previous Call SID registrations', { code: 'INVALID_CALL_SID_ALIAS' });
+        }
+        for (const entry of previousRegistrations) {
+            if (!entry || !Number.isInteger(entry.registrationSequence) || entry.registrationSequence < 1) {
+                throw new HttpError(400, 'Invalid previous Call SID registration sequence', { code: 'INVALID_CALL_SID_ALIAS' });
+            }
+            requireSid(entry.callSid, 'CA');
+        }
+        const registrationSequence = req.body.registrationSequence;
+        if (registrationSequence !== undefined && (!Number.isInteger(registrationSequence) || registrationSequence < 1)) {
+            throw new HttpError(400, 'Invalid Call SID registration sequence', { code: 'INVALID_CALL_SID_SEQUENCE' });
+        }
         if (!(await sessionStore.owns(req.voicemlSession, VENDOR_CALL_KEY, req.body.vendorCallKey))) {
             throw new HttpError(404, 'Voice call was not created by this session', { code: 'VOICE_CALL_NOT_FOUND' });
         }
         await sessionStore.own(req.voicemlSession, CALL_SID, req.params.callSid);
-        await recordingSync.attachCallSid(req.voicemlSession, req.body.vendorCallKey, req.params.callSid);
-        res.json({ success: true });
+        for (const entry of previousRegistrations) {
+            await sessionStore.own(req.voicemlSession, CALL_SID, entry.callSid);
+        }
+        const result = await recordingSync.attachCallSid(req.voicemlSession, req.body.vendorCallKey, req.params.callSid, {
+            previousRegistrations,
+            registrationSequence: registrationSequence || null,
+            validateOwnership: true,
+        });
+        res.json({ success: true, ...(result.pending ? { pending: true } : {}) });
     }));
 
     app.post('/api/voiceml/calls/:callSid/transfer', authenticate, route(async (req, res) => {
