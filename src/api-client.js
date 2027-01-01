@@ -138,10 +138,13 @@ export class ConnectorApi {
         });
     }
 
-    registerProviderCall(callSid, vendorCallKey) {
+    registerProviderCall(callSid, vendorCallKey, registrationSequence = 0) {
         return this.request(`/voiceml/calls/${encodeURIComponent(callSid)}/register`, {
             method: 'POST',
-            body: { vendorCallKey },
+            body: {
+                vendorCallKey,
+                ...(registrationSequence ? { registrationSequence } : {}),
+            },
         });
     }
 

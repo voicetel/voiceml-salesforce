@@ -54,71 +54,254 @@ export class RecordingSync {
         this.stopped = false;
     }
 
+    async #linkForCallSid(agentKey, callSid, time) {
+        const current = await this.state.get(
+            'SELECT voice_call_id, tenant, vendor_call_key, registration_sequence FROM call_links WHERE call_sid = ? AND agent_key = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1',
+            callSid,
+            agentKey,
+            time,
+        );
+        if (current) {
+            return current;
+        }
+        return this.state.get(
+            `SELECT l.voice_call_id, l.tenant, l.vendor_call_key, l.registration_sequence
+             FROM call_sid_aliases a
+             JOIN call_links l ON l.link_key = a.link_key
+             WHERE a.call_sid = ? AND a.agent_key = ? AND a.expires_at > ? AND l.expires_at > ?
+             ORDER BY a.registration_sequence DESC LIMIT 1`,
+            callSid,
+            agentKey,
+            time,
+            time,
+        );
+    }
+
+    async #writeAlias(agentKey, callSid, key, vendorCallKey, sequence, expiresAt) {
+        const existing = await this.state.get(
+            'SELECT link_key, registration_sequence FROM call_sid_aliases WHERE agent_key = ? AND call_sid = ?',
+            agentKey,
+            callSid,
+        );
+        if (existing && existing.link_key !== key) {
+            throw new HttpError(409, 'Call SID is already bound to another Voice Call', { code: 'CALL_SID_CONFLICT' });
+        }
+        if (existing && existing.registration_sequence > sequence) {
+            return;
+        }
+        await this.state.run(
+            `INSERT INTO call_sid_aliases (agent_key, call_sid, link_key, registration_sequence, vendor_call_key, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (agent_key, call_sid) DO UPDATE SET
+                registration_sequence = excluded.registration_sequence,
+                vendor_call_key = excluded.vendor_call_key,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at`,
+            agentKey,
+            callSid,
+            key,
+            sequence,
+            vendorCallKey,
+            this.now(),
+            expiresAt,
+        );
+    }
+
+    async #attachWaitingJobs(key, agentKey, voiceCallId, tenant) {
+        const tenantValue = typeof tenant === 'string' ? tenant : JSON.stringify(tenant || {});
+        await this.state.run(
+            `UPDATE recording_jobs SET voice_call_id = ?, tenant = ?
+             WHERE agent_key = ? AND voice_call_id IS NULL AND call_sid IN (
+                 SELECT call_sid FROM call_links WHERE link_key = ?
+                 UNION
+                 SELECT call_sid FROM call_sid_aliases WHERE link_key = ? AND agent_key = ?
+             )`,
+            voiceCallId,
+            tenantValue,
+            agentKey,
+            key,
+            key,
+            agentKey,
+        );
+    }
+
+    async resolveCall(agentKey, callSid) {
+        const link = await this.#linkForCallSid(agentKey, callSid, this.now());
+        if (!link?.vendor_call_key) {
+            return null;
+        }
+        let tenant = {};
+        try {
+            tenant = JSON.parse(link.tenant || '{}');
+        } catch {
+            // A malformed legacy tenant value cannot be used for a new transcript.
+        }
+        return { vendorCallKey: link.vendor_call_key, voiceCallId: link.voice_call_id, tenant };
+    }
+
+    async #backfillTranscriptions(session, key, vendorCallKey, tenant) {
+        const backfilled = [];
+        let tenantValue = tenant;
+        if (typeof tenantValue === 'string') {
+            try {
+                tenantValue = JSON.parse(tenantValue);
+            } catch {
+                tenantValue = {};
+            }
+        }
+        const streams = await this.state.all(
+            `SELECT stream_key FROM callback_routes WHERE agent_key = ?
+             UNION
+             SELECT event_stream_key FROM sessions WHERE agent_key = ? AND event_stream_key IS NOT NULL`,
+            session.agentKey,
+            session.agentKey,
+        );
+        const aliases = await this.state.all('SELECT call_sid FROM call_sid_aliases WHERE link_key = ?', key);
+        const current = await this.state.get('SELECT call_sid FROM call_links WHERE link_key = ?', key);
+        const callSids = new Set([current?.call_sid, ...aliases.map((row) => row.call_sid)].filter(Boolean));
+        for (const { stream_key: streamKey } of streams) {
+            const rows = await this.state.all('SELECT seq, value FROM events WHERE stream_key = ?', streamKey);
+            for (const row of rows) {
+                let event;
+                try {
+                    event = this.state.open(row.value);
+                } catch {
+                    continue;
+                }
+                if (event.type !== 'transcription' || !callSids.has(event.providerCallId) || event.vendorCallKey) {
+                    continue;
+                }
+                event.vendorCallKey = vendorCallKey;
+                event.tenant = tenantValue;
+                await this.state.run(
+                    'UPDATE events SET value = ? WHERE stream_key = ? AND seq = ?',
+                    this.state.seal(event),
+                    streamKey,
+                    row.seq,
+                );
+                backfilled.push({ streamKey, seq: row.seq, event });
+            }
+        }
+        return backfilled;
+    }
+
     // Remembers the Voice Call a session created for one of its calls.
     async link(session, { vendorCallKey, voiceCallId, tenant }) {
         if (!session?.agentKey || !vendorCallKey || !voiceCallId) {
-            return;
+            return [];
         }
         const time = this.now();
+        const key = linkKey(session.agentKey, vendorCallKey);
+        const backfilled = [];
         await this.state.transaction(async () => {
             await this.state.run(
-                `INSERT INTO call_links (link_key, agent_key, voice_call_id, tenant, call_sid, created_at, expires_at)
-                 VALUES (?, ?, ?, ?, NULL, ?, ?)
+                `INSERT INTO call_links (link_key, agent_key, voice_call_id, tenant, call_sid, vendor_call_key, registration_sequence, created_at, expires_at)
+                 VALUES (?, ?, ?, ?, NULL, ?, 0, ?, ?)
                  ON CONFLICT (link_key) DO UPDATE SET
                     voice_call_id = excluded.voice_call_id,
                     tenant = excluded.tenant,
+                    vendor_call_key = excluded.vendor_call_key,
                     expires_at = excluded.expires_at`,
-                linkKey(session.agentKey, vendorCallKey),
+                key,
                 session.agentKey,
                 voiceCallId,
                 JSON.stringify(tenant || {}),
+                vendorCallKey,
                 time,
                 time + LINK_TTL_MS,
             );
-            // A callback may have arrived before the browser registered the
-            // VoiceML call SID. Attach any such waiting recording now.
-            await this.state.run(
-                `UPDATE recording_jobs
-                 SET voice_call_id = ?, tenant = ?
-                 WHERE agent_key = ? AND voice_call_id IS NULL
-                   AND call_sid = (SELECT call_sid FROM call_links WHERE link_key = ?)`,
-                voiceCallId,
-                JSON.stringify(tenant || {}),
-                session.agentKey,
-                linkKey(session.agentKey, vendorCallKey),
+            const current = await this.state.get('SELECT call_sid, registration_sequence FROM call_links WHERE link_key = ?', key);
+            const latest = await this.state.get(
+                'SELECT call_sid, registration_sequence FROM call_sid_aliases WHERE link_key = ? ORDER BY registration_sequence DESC LIMIT 1',
+                key,
             );
+            if (latest && (!current.call_sid || latest.registration_sequence > current.registration_sequence)) {
+                await this.state.run(
+                    'UPDATE call_links SET call_sid = ?, registration_sequence = ? WHERE link_key = ?',
+                    latest.call_sid,
+                    latest.registration_sequence,
+                    key,
+                );
+            }
+            await this.state.run('UPDATE call_sid_aliases SET expires_at = ? WHERE link_key = ?', time + LINK_TTL_MS, key);
+            backfilled.push(...await this.#backfillTranscriptions(session, key, vendorCallKey, tenant));
+            await this.#attachWaitingJobs(key, session.agentKey, voiceCallId, tenant);
         });
         this.kick();
+        return backfilled;
     }
 
-    // Records which VoiceML call is the agent's leg of the Voice Call.
-    async attachCallSid(session, vendorCallKey, callSid) {
+    // Records which VoiceML call is the agent's leg of the Voice Call. Sequence
+    // checks prevent delayed registrations from moving the current SID backward.
+    async attachCallSid(session, vendorCallKey, callSid, { registrationSequence = null, deferKick = false } = {}) {
         if (!session?.agentKey) {
-            return;
+            return { pending: false };
         }
         const key = linkKey(session.agentKey, vendorCallKey);
-        await this.state.transaction(async () => {
-            const changed = await this.state.run(
-                'UPDATE call_links SET call_sid = ? WHERE link_key = ?',
+        const result = await this.state.transaction(async () => {
+            const link = await this.state.get('SELECT * FROM call_links WHERE link_key = ?', key);
+            const latest = await this.state.get(
+                'SELECT COALESCE(MAX(registration_sequence), 0) AS sequence FROM call_sid_aliases WHERE link_key = ?',
+                key,
+            );
+            const sequence = registrationSequence || Math.max(link?.registration_sequence || 0, latest?.sequence || 0) + 1;
+            if (link && sequence < link.registration_sequence) {
+                throw new HttpError(409, 'Call SID registration is stale', { code: 'CALL_SID_CONFLICT' });
+            }
+            if (link && sequence === link.registration_sequence && link.call_sid !== callSid) {
+                throw new HttpError(409, 'Call SID registration sequence conflicts with the current SID', { code: 'CALL_SID_CONFLICT' });
+            }
+            const current = await this.state.get(
+                'SELECT link_key FROM call_links WHERE agent_key = ? AND call_sid = ? AND link_key <> ?',
+                session.agentKey,
                 callSid,
                 key,
             );
-            if (changed.changes === 0) {
-                return;
+            if (current) {
+                throw new HttpError(409, 'Call SID is already bound to another Voice Call', { code: 'CALL_SID_CONFLICT' });
             }
-            const link = await this.state.get('SELECT voice_call_id, tenant FROM call_links WHERE link_key = ?', key);
-            if (link) {
-                await this.state.run(
-                    `UPDATE recording_jobs SET voice_call_id = ?, tenant = ?
-                     WHERE agent_key = ? AND call_sid = ? AND voice_call_id IS NULL`,
-                    link.voice_call_id,
-                    link.tenant,
-                    session.agentKey,
-                    callSid,
-                );
+            const alias = await this.state.get(
+                'SELECT link_key, registration_sequence FROM call_sid_aliases WHERE agent_key = ? AND call_sid = ?',
+                session.agentKey,
+                callSid,
+            );
+            if (alias && alias.registration_sequence > sequence) {
+                throw new HttpError(409, 'Call SID registration is stale', { code: 'CALL_SID_CONFLICT' });
             }
+            const expiresAt = link?.expires_at || this.now() + LINK_TTL_MS;
+            if (!link) {
+                await this.#writeAlias(session.agentKey, callSid, key, vendorCallKey, sequence, expiresAt);
+                return { pending: true };
+            }
+            if (link.call_sid === callSid && sequence <= link.registration_sequence) {
+                await this.#attachWaitingJobs(key, session.agentKey, link.voice_call_id, link.tenant);
+                const backfilled = await this.#backfillTranscriptions(session, key, vendorCallKey, link.tenant);
+                return { pending: false, backfilled };
+            }
+            if (link.call_sid) {
+                await this.#writeAlias(session.agentKey, link.call_sid, key, vendorCallKey, link.registration_sequence, expiresAt);
+            }
+            await this.#writeAlias(session.agentKey, callSid, key, vendorCallKey, sequence, expiresAt);
+            await this.state.run(
+                'UPDATE call_links SET call_sid = ?, registration_sequence = ? WHERE link_key = ? AND agent_key = ?',
+                callSid,
+                sequence,
+                key,
+                session.agentKey,
+            );
+            const updated = await this.state.get('SELECT voice_call_id, tenant FROM call_links WHERE link_key = ?', key);
+            if (updated) {
+                await this.#attachWaitingJobs(key, session.agentKey, updated.voice_call_id, updated.tenant);
+            }
+            const backfilled = updated
+                ? await this.#backfillTranscriptions(session, key, vendorCallKey, updated.tenant)
+                : [];
+            return { pending: false, backfilled };
         });
-        this.kick();
+        if (!deferKick) {
+            this.kick();
+        }
+        return result;
     }
 
     // Takes a recording callback. Only a completed recording is written, and
@@ -142,12 +325,7 @@ export class RecordingSync {
                     return false;
                 }
                 if (!existing.voice_call_id) {
-                    const link = await this.state.get(
-                        'SELECT voice_call_id, tenant FROM call_links WHERE call_sid = ? AND agent_key = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1',
-                        event.providerCallId,
-                        session.agentKey,
-                        time,
-                    );
+                    const link = await this.#linkForCallSid(session.agentKey, event.providerCallId, time);
                     if (link) {
                         await this.state.run(
                             'UPDATE recording_jobs SET voice_call_id = ?, tenant = ? WHERE recording_sid = ?',
@@ -160,12 +338,7 @@ export class RecordingSync {
                 // In particular, do not reset attempts or next_at here.
                 return true;
             }
-            const link = await this.state.get(
-                'SELECT voice_call_id, tenant FROM call_links WHERE call_sid = ? AND agent_key = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1',
-                event.providerCallId,
-                session.agentKey,
-                time,
-            );
+            const link = await this.#linkForCallSid(session.agentKey, event.providerCallId, time);
             await this.state.run(
                 `INSERT INTO recording_jobs
                     (recording_sid, agent_key, call_sid, voice_call_id, tenant, duration, recorded_at, synced, attempts, next_at, created_at, expires_at)
