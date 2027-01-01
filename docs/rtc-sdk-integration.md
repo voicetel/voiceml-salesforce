@@ -21,6 +21,8 @@ The connector tracks npm's `latest` tag for `@voicetel.com/voiceml-rtc` and test
 | `device.completeConsultTransfer()`, `startThreeWay()` | Not enabled | — | SDK reports unsupported on the default SIP transport; platform transfer/conference support or the gated application-level APIs above are required |
 | `device.meeting.startScreenShare()`, `handoff()` | Not exposed | — | SDK reports unsupported |
 | `call.sendMessage()`, `messageReceived` (application data inside a call) | Not used for agent SMS/MMS | — | Keep separate from `device.messages` extension texting and the REST SMS/MMS bridge |
+| `device.blf`, `device.voicemail`, `device.presence` | Not exposed | — | Not wired into the connector; Omni-Channel remains the source of agent presence |
+| `Meeting` / `MeetingSession` standalone rooms | Not exposed | — | Not wired into the connector; separate from `device.meeting` call video |
 
 ## Console utility shell
 
