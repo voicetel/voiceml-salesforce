@@ -80,7 +80,6 @@ The suite covers:
 - Sign-in allowlisting, rate limiting and session caps, server-side SCRT tenant pinning, media download disposition, grant reuse, date ordering, bounded history sync, and the maintenance sweep.
 - The state database: sealed values that reject tampering and a changed key, transactions that commit as a whole or not at all, expiry, and a connector restart at the store, bridge and HTTP level.
 - Durable callback routes (stable URL and route event log across logout and re-sign-in), failed-job retention/replay API, capability-gated multi-call controls, RTC text ingress/receipts/Salesforce reply routing, console utility bridge actions, and RTC diagnostics/video/hardware/text adapter boundaries.
-- Internal same-agent Device handoff with synthetic Devices: registration transfer without dual registration, single-call source ownership enforcement and incoming-call refusal during handoff, selected-microphone gating, one local session/PhoneCall, sequence-ordered provider SID registration with pending-link completion, cross-call conflict rejection, durable old-SID aliases for recording and transcription, stale-update suppression, unsupported and cross-account refusal, rollback notification, repeated handoff, in-flight token refresh and construction-time ICE policy, target text handlers, stale source-dialog suppression and retired-device cleanup. Public RTC state reports handoff disabled pending live verification; no agent-facing handoff command or button is enabled by these tests.
 
 These tests do **not** turn the optional SIP-domain recording helpers into browser signalling, and they do not prove that a tenant’s server-fixed TwiML application maps `From` to caller ID or that recording/transcription callbacks correlate correctly. Those remain live checks.
 
@@ -94,7 +93,6 @@ The following require credentials and infrastructure outside this repository and
 - Real SCRT Voice Call creation/update, recording playback in the Voice Call UI, and transcription display.
 - A real far-end `REFER` transfer against a VoiceML/TwiML-routed call, including a refused target and a direct-extension target, confirming provider Call SID re-registration, caller identity display and `CALL_UPDATED` behavior in Salesforce.
 - A live outgoing TwiML application pass proving case-sensitive `To`, `From`, and `VendorCallKey` handling, explicit `From` caller-ID behavior, and real Call SID timing/correlation.
-- Explicit paired-device handoff is implemented only behind synthetic tests and is **not enabled for agents**. It still needs live Salesforce/VoiceML evidence for registration transfer, call identity and callback correlation, media isolation, rollback, repeated handoff, token refresh, and unexpected tab closure.
 - Deployed `VOICEML_AGENTS` removal/rotation behavior, including reauthentication after account, signing key/secret, outgoing application, or access-key-hash changes.
 - A live pass proving VoiceML Message StatusCallback signatures against the connector validator (the platform signs them), required before delivery-receipt verification can pass.
 - Salesforce MessagingChannel, ConversationChannelDefinition, Interaction API, AgentWork, and Pub/Sub delivery.
@@ -102,6 +100,10 @@ The following require credentials and infrastructure outside this repository and
 - Production-scale load. Multi-replica deployment is unsupported.
 
 ## Live checklist
+
+### Explicit Device handoff (disabled)
+
+The connector does not currently expose or implement agent-facing Device handoff. Public RTC capabilities report it as disabled. Before any future implementation, complete a paired-device design and record live Salesforce/VoiceML evidence for same-agent registration ownership, provider SID ordering and aliases, recording and transcription correlation after record loss, token and ICE refresh, credential redaction, and unexpected tab closure. Unexpected tab closure is a separate recovery case and is not automatic call recovery.
 
 Use a scratch org and the platform’s dedicated real test numbers. Do not invent 555-style destinations and do not use production customer numbers.
 
@@ -145,17 +147,6 @@ Use a scratch org and the platform’s dedicated real test numbers. Do not inven
 - [ ] Confirm VoiceML sends `AccountSid` on incoming client legs, and that it matches the agent's account.
 - [ ] With `device.capabilities.multiCall/callWaiting/swap/consult` supported, verify a second outbound call, a waiting inbound call, swap, and consult/cancel in both the console utility and Salesforce where controls are available. Confirm unsupported transports keep the capacity/`486` behavior.
 - [ ] Verify audio diagnostics, microphone/speaker self-tests, Media Session mute/hangup, and video start/stop with remote video display from the utility. Confirm denied/failed video leaves audio intact and tracks stop on stop, hangup and logout.
-
-### Explicit Device handoff (not enabled)
-
-Use a dedicated test agent and the platform's dedicated real test numbers. Keep the agent-facing command and utility button hidden or disabled until every applicable item has sanitized evidence recorded here.
-
-- [ ] With two Devices for the same identity and account, confirm the source unregisters before the target registers, there is no intentional dual registration or second connector tab lock, and the target becomes the sole registered Device after the takeover. Inspect the SDK Contact lock handoff and confirm the retired source Contact is released when the old dialog closes. Verify unsupported source/target capabilities remain hidden or return a typed unsupported result without changing the call. Confirm a second active call on the source Device and a selected-microphone configuration are refused without unregistering or creating a target.
-- [ ] Hand off an open inbound and outbound call. Confirm the same Salesforce `voiceCallId`, `vendorCallKey` and local session remain active, with one call and no duplicate `CALL_CONNECTED` or `HANGUP`; confirm any provider Call SID/party change publishes `CALL_UPDATED` and recording/transcription callbacks correlate to both the replacement SID and retained old-SID aliases. Delay an older registration and confirm it cannot move the link backward or publish over a newer SID. Confirm pending registrations complete when the Voice Call link arrives, cross-call and unverified historical aliases are refused, and verified old-SID transcription remains deliverable after the browser record is gone.
-- [ ] Confirm the old dialog is isolated with no dual audio, a refused target restores the source call and registration, a repeated handoff uses the new Device for subsequent controls, and an in-flight target token refresh completes before commit (or retries through the committed Device) without another registration or cross-account credential acceptance. Confirm target text handlers and receipts continue after handoff, and that ICE changes during takeover affect subsequent calls only while the handed-off Call retains its construction-time list.
-- [ ] Inspect browser and connector logs, events and v2 browser storage: no RTC access token, reconnect/`connectToken` credential, TURN credential or agent session credential may appear.
-- [ ] Separately record unexpected tab closure and reload during and after handoff, including source/target closure, `closeProtection`, call termination and orphaned Voice Call cleanup. Do not claim automatic media recovery or tab-to-tab handoff from this test.
-- [ ] Record SDK version, browser, Salesforce org and VoiceML call-flow evidence here before exposing a native or console utility control. If any check is unavailable, leave the capability hidden or disabled.
 
 ### Far-end transfer
 

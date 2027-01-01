@@ -197,7 +197,6 @@ describe('VoiceML SDK call lifecycle', () => {
 
         const nextSid = 'CA' + 'c'.repeat(32);
         softphone.emit('reconnected', { sessionId: 'rtc-inbound-1', providerCallId: nextSid, from: 'client:carol' });
-        await viWait();
 
         expect(record.providerCallId).toBe(nextSid);
         expect(record.providerRegistered).toBe(nextSid);
@@ -205,7 +204,7 @@ describe('VoiceML SDK call lifecycle', () => {
         expect(call.contact).toMatchObject({ id: nextSid, phoneNumber: 'client:carol', name: 'client:carol' });
         expect(call.fromContact).toMatchObject({ id: nextSid, phoneNumber: 'client:carol', name: 'client:carol' });
         expect(api.registerProviderCall).toHaveBeenCalledTimes(1);
-        expect(api.registerProviderCall).toHaveBeenCalledWith(nextSid, 'scv-test-1', expect.any(Array), expect.any(Number));
+        expect(api.registerProviderCall).toHaveBeenCalledWith(nextSid, 'scv-test-1');
         expect(api.createVoiceCall).not.toHaveBeenCalled();
         expect(api.updateVoiceCall).not.toHaveBeenCalled();
         expect(publish).toHaveBeenCalledTimes(1);
@@ -235,12 +234,11 @@ describe('VoiceML SDK call lifecycle', () => {
 
         const nextSid = 'CA' + 'd'.repeat(32);
         softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: nextSid, from: '+18025550177' });
-        await viWait();
         expect(record.providerCallId).toBe(nextSid);
         expect(call.phoneNumber).toBe('+18025550177');
         expect(call.toContact).toMatchObject({ id: nextSid, phoneNumber: '+18025550177' });
         expect(call.fromContact.phoneNumber).toBe(CALLER_ID);
-        expect(api.registerProviderCall).toHaveBeenCalledWith(nextSid, 'scv-test-1', expect.any(Array), expect.any(Number));
+        expect(api.registerProviderCall).toHaveBeenCalledWith(nextSid, 'scv-test-1');
         expect(events(publish, Constants.VOICE_EVENT_TYPE.CALL_UPDATED)).toHaveLength(1);
 
     });
@@ -255,28 +253,12 @@ describe('VoiceML SDK call lifecycle', () => {
         api.registerProviderCall.mockClear();
 
         softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: CALL_SID, from: CUSTOMER_NUMBER });
-        await viWait();
         expect(record.providerCallId).toBe(CALL_SID);
         expect(call.phoneNumber).toBe(CUSTOMER_NUMBER);
         expect(call.toContact.phoneNumber).toBe(CUSTOMER_NUMBER);
         expect(api.registerProviderCall).not.toHaveBeenCalled();
         expect(publish).not.toHaveBeenCalled();
         expect(call.state).toBe(Constants.CALL_STATE.CONNECTED);
-    });
-
-    it('does not retry or publish for an unchanged refused reconnect while registration is pending', async () => {
-        const { sdk, softphone, api, publish } = context;
-        const pending = Promise.withResolvers();
-        api.registerProviderCall.mockReturnValue(pending.promise);
-        await sdk.dial({ phoneNumber: CUSTOMER_NUMBER });
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        api.registerProviderCall.mockClear();
-        publish.mockClear();
-        softphone.emit('reconnected', { sessionId: 'rtc-outbound-1', providerCallId: CALL_SID, from: CUSTOMER_NUMBER });
-        await Promise.resolve();
-        expect(api.registerProviderCall).not.toHaveBeenCalled();
-        expect(publish).not.toHaveBeenCalled();
-        pending.resolve();
     });
 
     it('restores active calls for Salesforce replay and finishes wrap-up', async () => {

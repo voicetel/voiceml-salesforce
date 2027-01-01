@@ -58,6 +58,14 @@ describe('VoiceML SDK initialization and capabilities', () => {
         expect(sdk.getSharedCapabilities().hasTransferToOmniFlow).toBe(false);
     });
 
+    it('does not advertise Device handoff through RTC capabilities', async () => {
+        const { sdk, softphone } = makeSdk();
+        softphone.capabilities.deviceHandoff = true;
+        const capabilities = await sdk.getRtcCapabilities();
+        expect(capabilities.deviceHandoff).toBe(false);
+        expect(capabilities.reasons.deviceHandoff).toContain('disabled');
+    });
+
     it('returns valid agent status and configuration DTOs', async () => {
         const { sdk } = makeSdk();
         expect(sdk.getAgentConfig().selectedPhone.type).toBe(Constants.PHONE_TYPE.SOFT_PHONE);
