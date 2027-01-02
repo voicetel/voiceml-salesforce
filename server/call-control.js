@@ -159,11 +159,20 @@ export class CallControlService {
     }
 
     async updateParticipant(session, { conferenceId, callSid, hold, muted }) {
+        if (hold !== undefined) {
+            // Verified against the platform on 2027-01-02 (P5 in
+            // docs/transfer-conference-design.md): Hold updates are refused
+            // with 400 "Participant is not in the conference" even for a
+            // connected, listed participant, while Muted and DELETE on the
+            // same participant succeed. Conference hold/swap stays disabled
+            // until the platform accepts Hold; rerun
+            // scripts/verify-transfer-primitives.mjs --live to recheck.
+            throw new HttpError(409, 'Participant hold is refused by the VoiceML platform', { code: 'CONTROL_UNSUPPORTED' });
+        }
         const form = {};
-        if (hold !== undefined) form.Hold = hold ? 'true' : 'false';
         if (muted !== undefined) form.Muted = muted ? 'true' : 'false';
         if (Object.keys(form).length === 0) {
-            throw new HttpError(400, 'hold or muted is required', { code: 'INVALID_PARAMETER' });
+            throw new HttpError(400, 'muted is required', { code: 'INVALID_PARAMETER' });
         }
         const conferenceSid = await this.#resolveConference(session, conferenceId);
         const result = await this.voicemlClient.updateParticipant(session, conferenceSid, callSid, form);
