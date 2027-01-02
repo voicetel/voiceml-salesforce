@@ -95,12 +95,7 @@ function render() {
     elements.transfer.disabled = !hasCall;
     elements.startConference.disabled = !hasCall;
     elements.addParticipant.disabled = !hasCall || !activeConferenceId;
-    // Participant hold is refused by the VoiceML platform (400 "Participant is
-    // not in the conference" for a connected, listed participant; verified
-    // 2027-01-02, P5 in docs/transfer-conference-design.md). Keep the control
-    // disabled until scripts/verify-transfer-primitives.mjs --live reports the
-    // hold checks passing.
-    elements.holdParticipant.disabled = true;
+    elements.holdParticipant.disabled = !hasCall || !activeConferenceId || !elements.conferenceParticipant.value.trim();
     elements.removeParticipant.disabled = !hasCall || !activeConferenceId || !elements.conferenceParticipant.value.trim();
     elements.callControlStatus.textContent = !hasCall
         ? 'Connect a call first.'
@@ -165,6 +160,9 @@ elements.startConference.addEventListener('click', async () => {
     render();
 });
 elements.addParticipant.addEventListener('click', () => run('add-participant', { destination: elements.destination.value.trim() }));
+elements.holdParticipant.addEventListener('click', () => run('update-participant', {
+    participantCallSid: elements.conferenceParticipant.value.trim(), hold: true,
+}));
 elements.removeParticipant.addEventListener('click', () => run('remove-participant', {
     participantCallSid: elements.conferenceParticipant.value.trim(),
 }));
