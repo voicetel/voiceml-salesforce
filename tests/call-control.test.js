@@ -102,6 +102,23 @@ describe('application-level transfer and conference', () => {
             .rejects.toMatchObject({ status: 409, code: 'CALL_LEG_NOT_FOUND' });
         expect(client.updateCall).not.toHaveBeenCalled();
     });
+
+    it('propagates the platform refusal when hold hits an unstarted conference', async () => {
+        // Twilio-parity behavior (callBroadcast#928): a single-participant
+        // conference is not started and the platform refuses participant Hold
+        // with 400 "Participant is not in the conference". The service must
+        // forward the hold and let that error through untouched, so the HTTP
+        // layer can surface it instead of masking it as a connector failure.
+        const client = fakeClient();
+        client.updateParticipant.mockRejectedValue(Object.assign(new Error('Participant is not in the conference'), {
+            status: 400, code: 400, body: { message: 'Participant is not in the conference', code: 400 },
+        }));
+        const service = new CallControlService({ voicemlClient: client, config: controlConfig() });
+        await expect(service.updateParticipant({ accountSid: 'AC11111111111111111111111111111111' }, {
+            conferenceId: CONFERENCE_SID, callSid: 'CA33333333333333333333333333333333', hold: true,
+        })).rejects.toMatchObject({ status: 400, message: 'Participant is not in the conference', code: 400 });
+        expect(client.updateParticipant).toHaveBeenCalledWith(expect.anything(), CONFERENCE_SID, 'CA33333333333333333333333333333333', { Hold: 'true' });
+    });
 });
 
 describe('call control HTTP routes', () => {
@@ -169,5 +186,28 @@ describe('call control HTTP routes', () => {
             method: 'POST', body: JSON.stringify({ to: '+18025550101' }),
         });
         expect(foreign.status).toBe(404);
+    });
+
+    it('returns the platform refusal body when participant hold fails', async () => {
+        // The single-participant conference 400 (callBroadcast#928 parity
+        // behavior) must reach the API caller with its status, message and
+        // upstream body, not as a generic 500.
+        client.updateParticipant.mockRejectedValue(Object.assign(new Error('Participant is not in the conference'), {
+            status: 400, code: 400, body: { message: 'Participant is not in the conference', code: 400 },
+        }));
+        const registered = await request(`/api/voiceml/calls/${AGENT_CALL}/register`, { method: 'POST', body: JSON.stringify({ vendorCallKey: 'scv-1' }) });
+        expect(registered.status).toBe(200);
+        const conference = await request(`/api/voiceml/calls/${AGENT_CALL}/conference`, { method: 'POST', body: JSON.stringify({ vendorCallKey: 'scv-1' }) });
+        expect(conference.status).toBe(200);
+        const conf = await conference.json();
+        const hold = await request(`/api/voiceml/conferences/${encodeURIComponent(conf.conferenceName)}/participants/CA33333333333333333333333333333333`, {
+            method: 'POST', body: JSON.stringify({ hold: true }),
+        });
+        expect(hold.status).toBe(400);
+        expect(await hold.json()).toEqual({
+            message: 'Participant is not in the conference',
+            code: 400,
+            details: { message: 'Participant is not in the conference', code: 400 },
+        });
     });
 });

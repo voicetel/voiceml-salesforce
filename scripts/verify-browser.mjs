@@ -186,6 +186,86 @@ async function verify(page, config) {
         assert.deepEqual(utilityErrors, []);
         await utility.close();
         console.log('PASS: console utility controls the existing Device without a second registration');
+        if (!staging) {
+            // The Hold participant control was disabled wholesale while
+            // participant hold looked broken (PR #12) and re-enabled after the
+            // two-participant reprobe (PR #13). Guard that logic: the button
+            // must be enabled exactly when a call is connected, a conference
+            // is active and a participant SID is entered, and clicking it must
+            // dispatch update-participant with hold: true. An in-page fake
+            // bridge on the utility BroadcastChannel drives the scenario
+            // without a live call, and keeps it off the real bridge.
+            const scenario = await page.context().newPage();
+            scenario.setDefaultTimeout(10000);
+            const scenarioErrors = [];
+            scenario.on('pageerror', error => scenarioErrors.push(error.message));
+            await isolate(scenario, origin);
+            await scenario.addInitScript(() => {
+                const instances = [];
+                globalThis.BroadcastChannel = class ScenarioChannel {
+                    constructor(name) {
+                        this.name = name;
+                        this.listeners = [];
+                        instances.push(this);
+                    }
+                    addEventListener(type, listener) {
+                        if (type === 'message') this.listeners.push(listener);
+                    }
+                    removeEventListener(type, listener) {
+                        this.listeners = this.listeners.filter(known => known !== listener);
+                    }
+                    postMessage(message) {
+                        for (const instance of instances) {
+                            if (instance === this) continue;
+                            for (const listener of instance.listeners) setTimeout(() => listener({ data: message }), 0);
+                        }
+                    }
+                    close() {
+                        const index = instances.indexOf(this);
+                        if (index >= 0) instances.splice(index, 1);
+                    }
+                };
+                const captured = [];
+                const state = {
+                    ready: true,
+                    capabilities: { meeting: { video: { status: 'unsupported', reason: 'The scenario has no video.' } } },
+                    calls: [{
+                        callId: 'scenario-call', callType: 'inbound', phoneNumber: '+18025550100',
+                        state: 'connected', isMuted: false, isOnHold: false, holdEnabled: true, conferenceEnabled: true,
+                    }],
+                };
+                globalThis.__utilityScenario = { captured };
+                const bridge = new globalThis.BroadcastChannel('voiceml-utility');
+                bridge.addEventListener('message', (event) => {
+                    const message = event.data;
+                    if (message?.type !== 'UTILITY_REQUEST') return;
+                    captured.push({ action: message.action, args: message.args });
+                    const result = message.action === 'state'
+                        ? JSON.parse(JSON.stringify(state))
+                        : message.action === 'conference'
+                            ? { conferenceName: 'vml-scenario-conference', conferenceSid: 'CF00000000000000000000000000000001' }
+                            : {};
+                    bridge.postMessage({ type: 'UTILITY_RESPONSE', requestId: message.requestId, ok: true, result });
+                });
+            });
+            await scenario.goto(`${origin}/utility`);
+            await scenario.getByText('Connected to the VoiceML connector.').waitFor();
+            const hold = scenario.locator('#hold-participant');
+            assert(await hold.isDisabled(), 'Hold participant must start disabled without an active conference');
+            await scenario.locator('#conference-participant').fill('CA33333333333333333333333333333333');
+            assert(await hold.isDisabled(), 'Hold participant must stay disabled until a conference is active');
+            await scenario.locator('#start-conference').click();
+            await scenario.locator('#hold-participant:enabled').waitFor();
+            await hold.click();
+            await scenario.waitForFunction(() => (globalThis.__utilityScenario?.captured || [])
+                .some(entry => entry.action === 'update-participant'));
+            const captured = await scenario.evaluate(() => globalThis.__utilityScenario.captured);
+            const update = captured.find(entry => entry.action === 'update-participant');
+            assert.deepEqual(update.args, { participantCallSid: 'CA33333333333333333333333333333333', hold: true });
+            assert.deepEqual(scenarioErrors, []);
+            await scenario.close();
+            console.log('PASS: utility Hold participant enable logic and update-participant dispatch');
+        }
         const [logout] = await Promise.all([page.waitForResponse(endpoint('session/logout')), page.locator('#logout').click()]);
         assert(logout.ok());
         await page.locator('#dial:disabled').waitFor();
