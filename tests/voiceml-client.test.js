@@ -32,6 +32,19 @@ describe('VoiceML REST client', () => {
         expect(fetchImpl.mock.calls[1][1].body).toBe('Status=paused');
     });
 
+    it('surfaces the platform refusal for hold on an unstarted conference', async () => {
+        // A conference with a single participant is not started, and the
+        // platform (like Twilio) refuses participant Hold with this 400
+        // (callBroadcast#928). The raw upstream error must reach the caller
+        // intact: status, message, code and body.
+        fetchImpl.mockResolvedValue(response({ message: 'Participant is not in the conference', code: 400 }, 400));
+        const error = await client.updateParticipant(sessionCredentials(), 'CF00000000000000000000000000000001', CALL_SID, { Hold: 'true' })
+            .then(() => null, (caught) => caught);
+        expect(error).toMatchObject({ status: 400, message: 'Participant is not in the conference', code: 400 });
+        expect(error.body).toEqual({ message: 'Participant is not in the conference', code: 400 });
+        expect(fetchImpl.mock.calls[0][1].body).toBe('Hold=true');
+    });
+
     it('fetches WAV audio without appending .json and forwards Range', async () => {
         fetchImpl.mockResolvedValue(new Response('audio', { status: 206 }));
         await client.getRecordingAudio(sessionCredentials(), RECORDING_SID, 'bytes=0-99');
