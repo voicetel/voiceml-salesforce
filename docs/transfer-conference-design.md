@@ -1,6 +1,6 @@
 # Design: transfer, conference and supervision
 
-**Status: implemented; live provider confirmation still required.** `CallControlService`, the authenticated transfer/conference/participant/supervision routes, the `addParticipant`/`conference` connector wiring and the console utility controls implement the application-level design below. Every blocking prerequisite below still needs to pass against VoiceML before reliance on these controls. The native `swap` control is capability-gated separately where the RTC transport does not support it. The SDK's default transport still reports `completeConsultTransfer`/`startThreeWay` unsupported; those paths use these application-level APIs.
+**Status: implemented; PSTN blind-transfer and conference primitives verified on the dedicated test account 2027-01-02 (results below).** `CallControlService`, the authenticated transfer/conference/participant/supervision routes, the `addParticipant`/`conference` connector wiring and the console utility controls implement the application-level design below. Participant hold (P5) is refused by the platform and conference recordings (P7) are not produced, so conference hold/swap and conferenced recording controls remain disabled. The remaining open prerequisites are the `client:` dial target, status callbacks (P6) and connector-routed client legs. The native `swap` control is capability-gated separately where the RTC transport does not support it. The SDK's default transport still reports `completeConsultTransfer`/`startThreeWay` unsupported; those paths use these application-level APIs.
 
 ## Principle: the call graph lives on the platform, not in the browser
 
@@ -28,6 +28,22 @@ None of these is assumed; each needs a live test on the dedicated test numbers b
 | P7 | Recording continuity | Whether a redirect ends the current recording, and how `<Conference record>` names the result |
 
 If VoiceML exposes a different mechanism (for example a native transfer endpoint), the backend adapter changes; the browser contract and Salesforce mapping below do not.
+
+### Recorded results (2027-01-02, dedicated test account)
+
+Run with `scripts/verify-transfer-primitives.mjs --live` (REST-only probes against a real parked call on the test number; no Salesforce org involved):
+
+| # | Result | Evidence |
+| --- | --- | --- |
+| P1 | **Pass** (REST legs) | `GET /Calls.json?ParentCallSid=` accepted; after a redirect to `<Dial>`, the dialed child leg appears under the parent (`direction: outbound-dial`, in-progress) — exactly the `#counterpart` lookup. A REST-originated call itself has `parent_call_sid: null` and no children. Connector-routed **client** legs remain to be checked with a registered agent Device. |
+| P2 | **Pass** | `POST /Calls/{sid}.json` with inline `Twiml=` redirected a live in-progress call (200); the new TwiML executed (`<Say>`, `<Pause>`, `<Dial>`, `<Conference>` all observed taking effect). |
+| P3 | **Pass** (PSTN) | Redirect to `<Dial callerId><Number>` produced a connected child leg to the test number. `<Client>` targets untested — they need a registered Device (connector-routed call). |
+| P4 | **Pass** | Redirect to `<Conference>` created the conference; found via `GET /Conferences.json?FriendlyName=`; `POST /Conferences/{sid}/Participants.json` dialed a third party in (201 → `connected`, `member_count: 2`). |
+| P5 | **Hold fails; mute/remove pass** | `Muted=true` returned 200 and flipped state; `DELETE` participant returned 204. `Hold=true` returned **400 "Participant is not in the conference"** for a connected, listed participant (fetch and mute on the same SID succeed), with and without `HoldUrl`, and combined with `Muted=false` — a platform-side defect in participant hold. `Coaching`/`CallSidToCoach` untested. |
+| P6 | **Not tested** | Needs a reachable HTTPS callback endpoint and a deployed connector; run against staging. |
+| P7 | **Answered: no continuity** | A redirect **ends the in-progress recording** (finalized at 13 s, `completed`). `<Conference record="record-from-start">` produced **no conference recording** (list empty even after the conference completed). |
+
+Consequences applied in code: `CallControlService.updateParticipant` refuses any `hold` change with `CONTROL_UNSUPPORTED` (409) until P5 passes on rerun, and the console utility's **Hold participant** button stays disabled. Recording controls while conferenced remain disabled (P7 produced no conference recording to target). Blind transfer to PSTN, conference creation, participant add/mute/remove and supervision join rest on passing primitives; `client:` targets and callbacks stay gated on the remaining live checks.
 
 ## Backend API (new, authenticated, CSRF-protected)
 
@@ -64,8 +80,8 @@ The adapter's multi-call model tracks conference participants as `PhoneCall`s un
 
 ## Interaction with existing features
 
-- **Hold:** `Call.hold()` (SDK 0.4.1+; use 0.4.2 or newer) is correct for a two-party call. Once a call is in a conference, hold is a participant operation; the adapter switches strategy when the record has a conference SID.
-- **Recording:** recording control targets the agent leg today. In conference mode it must target the conference recording (P7); until confirmed, recording controls are disabled while conferenced.
+- **Hold:** `Call.hold()` (SDK 0.4.1+; use 0.4.2 or newer) is correct for a two-party call. Once a call is in a conference, hold would be a participant operation — but the platform refuses participant `Hold` (P5, recorded 2027-01-02), so the connector rejects conference-mode hold with `CONTROL_UNSUPPORTED` and the utility keeps the control disabled until the P5 rerun passes.
+- **Recording:** recording control targets the agent leg today. P7 (recorded 2027-01-02) confirmed a redirect ends the in-progress recording and `<Conference record>` produced no conference recording, so recording controls stay disabled while conferenced.
 - **Orphaned Voice Calls:** a transferred-away call is closed by the transfer itself; the new Voice Call belongs to the receiving agent's session, so the orphan sweep needs no change.
 - **Account binding:** every REST call uses the session's own account; a target agent must be in the same account (`VOICEML_AGENTS[target].accountSid`).
 
