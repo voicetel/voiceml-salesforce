@@ -81,14 +81,12 @@ describe('application-level transfer and conference', () => {
         expect(client.createParticipant).toHaveBeenCalledWith(expect.anything(), CONFERENCE_SID, {
             To: '+18025550101', From: CALLER_ID, Beep: 'false',
         });
-        // Participant hold is refused by the VoiceML platform (P5, verified
-        // 2027-01-02): the service rejects it with a typed error and never
-        // forwards it; mute still passes through.
-        await expect(service.updateParticipant(session, { conferenceId: CONFERENCE_SID, callSid: 'CA33333333333333333333333333333333', hold: true, muted: true }))
-            .rejects.toMatchObject({ status: 409, code: 'CONTROL_UNSUPPORTED' });
-        expect(client.updateParticipant).not.toHaveBeenCalled();
-        await service.updateParticipant(session, { conferenceId: CONFERENCE_SID, callSid: 'CA33333333333333333333333333333333', muted: true });
-        expect(client.updateParticipant).toHaveBeenCalledWith(expect.anything(), CONFERENCE_SID, 'CA33333333333333333333333333333333', { Muted: 'true' });
+        // Participant hold passes through (verified with a started,
+        // two-participant conference on 2027-01-02; the platform refuses it
+        // only while the conference has a single participant — see P5 in
+        // docs/transfer-conference-design.md).
+        await service.updateParticipant(session, { conferenceId: CONFERENCE_SID, callSid: 'CA33333333333333333333333333333333', hold: true, muted: true });
+        expect(client.updateParticipant).toHaveBeenCalledWith(expect.anything(), CONFERENCE_SID, 'CA33333333333333333333333333333333', { Hold: 'true', Muted: 'true' });
         await service.removeParticipant(session, { conferenceId: CONFERENCE_SID, callSid: 'CA33333333333333333333333333333333' });
         expect(client.removeParticipant).toHaveBeenCalledOnce();
         const supervised = await service.supervise(session, { conferenceId: CONFERENCE_SID, mode: 'listen', supervisorIdentity: 'agent1', from: CALLER_ID });

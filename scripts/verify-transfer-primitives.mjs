@@ -8,7 +8,11 @@
 // query-parameter support). With --live, the script places a real call to
 // --to (defaulting to TEST_ACCOUNT_NUMBER) that parks on <Pause>, then
 // exercises leg lookup, redirect, conference move, participant control and
-// recording on that call. Real calls may incur charges.
+// recording on that call. Participant control and the conference recording
+// run against a started conference: a second leg is dialed in via
+// participants.create, because the platform does not treat a
+// single-participant conference as started (callBroadcast#928). Two real
+// call legs are placed and may incur charges.
 //
 // Credentials come from the environment (or an untracked .env in the repo
 // root): TEST_ACCOUNT_SID, TEST_API_KEY, TEST_ACCOUNT_NUMBER, and optionally
@@ -107,7 +111,7 @@ const PARK_TWIML = '<Response><Pause length="45"/></Response>';
 const SAY_TWIML = '<Response><Say>Transfer primitive verification leg.</Say><Pause length="30"/></Response>';
 
 function conferenceTwiml(name) {
-    return `<Response><Dial><Conference startConferenceOnEnter="true" endConferenceOnExit="true" beep="false">${name}</Conference></Dial></Response>`;
+    return `<Response><Dial><Conference startConferenceOnEnter="true" endConferenceOnExit="true" beep="false" record="record-from-start">${name}</Conference></Dial></Response>`;
 }
 
 async function liveChecks() {
@@ -127,6 +131,7 @@ async function liveChecks() {
     const callSid = call?.sid ?? call?.Sid ?? call?.CallSid ?? null;
     record('LIVE originate', 'PASS', `created ${callSid} (status ${call?.Status ?? call?.status})`);
     if (!callSid) return;
+    let confRecordSid = null;
 
     try {
         // Wait for the call to be in progress.
@@ -191,24 +196,49 @@ async function liveChecks() {
             record('P4 (conference lookup)', confSid ? 'PASS' : 'FAIL',
                 confSid ? `conference ${confSid} found by FriendlyName` : `no conference named ${confName} appeared within 20s`);
             if (confSid) {
-                const parts = await api('GET', `/Conferences/${confSid}/Participants.json`);
-                const partList = parts.body?.Participants ?? parts.body?.participants ?? [];
-                const firstPart = (Array.isArray(partList) ? partList : [])[0];
-                const partSid = firstPart?.call_sid ?? firstPart?.CallSid ?? firstPart?.callSid ?? callSid;
-                record('P5 (list participants)', ok(parts) ? 'PASS' : 'FAIL',
-                    `${parts.status}; ${Array.isArray(partList) ? partList.length : '?'} participant(s)`);
+                confRecordSid = confSid;
                 const errText = (r) => r.status >= 400 ? `: ${JSON.stringify(r.body)?.slice(0, 300)}` : '';
+                const partSidOf = (p) => p?.call_sid ?? p?.CallSid ?? p?.callSid ?? null;
+                // The platform (like Twilio) does not treat a conference as
+                // started while it has a single participant, and participant
+                // Hold and record-from-start depend on that started state
+                // (callBroadcast#928). Dial a second participant in first so
+                // the checks below run against a started conference.
+                const second = await api('POST', `/Conferences/${confSid}/Participants.json`, {
+                    To: toNumber, From: fromNumber, Beep: 'false',
+                });
+                const secondSid = partSidOf(second.body);
+                record('P5 (second participant)', ok(second) ? 'PASS' : 'FAIL',
+                    `participants.create returned ${second.status}${secondSid ? ` (${secondSid})` : errText(second)}`);
+                let partList = [];
+                for (let attempt = 0; attempt < 15; attempt += 1) {
+                    await settle(2000);
+                    const parts = await api('GET', `/Conferences/${confSid}/Participants.json`);
+                    const listed = parts.body?.Participants ?? parts.body?.participants ?? [];
+                    partList = Array.isArray(listed) ? listed : [];
+                    const secondPart = partList.find((p) => partSidOf(p) === secondSid);
+                    if (partList.length >= 2 && String(secondPart?.status ?? secondPart?.Status ?? '').toLowerCase() === 'connected') break;
+                }
+                record('P5 (conference started)', partList.length >= 2 ? 'PASS' : 'FAIL',
+                    `${partList.length} participant(s): ${partList.map((p) => `${partSidOf(p)} ${String(p?.status ?? p?.Status ?? '').toLowerCase()}`).join(', ') || 'none'}`);
+                const firstPart = partList.find((p) => partSidOf(p) === callSid) ?? partList[0];
+                const partSid = partSidOf(firstPart) ?? callSid;
                 const hold = await api('POST', `/Conferences/${confSid}/Participants/${partSid}.json`, { Hold: 'true' });
-                record('P5 (hold participant)', ok(hold) ? 'PASS' : 'FAIL', `Hold=true returned ${hold.status}${errText(hold)}`);
+                record('P5 (hold participant)', ok(hold) ? 'PASS' : 'FAIL', `Hold=true on the started conference returned ${hold.status}${errText(hold)}`);
+                const heldFetch = await api('GET', `/Conferences/${confSid}/Participants/${partSid}.json`);
+                const heldState = String(heldFetch.body?.hold ?? heldFetch.body?.Hold ?? '?');
+                record('P5 (hold state)', heldState === 'true' ? 'PASS' : 'FAIL', `participant fetch after Hold=true shows hold=${heldState}`);
                 const holdUrl = await api('POST', `/Conferences/${confSid}/Participants/${partSid}.json`, { Hold: 'true', HoldUrl: 'https://voiceml.voicetel.com/hold-music' });
                 record('P5 (hold with HoldUrl)', ok(holdUrl) ? 'PASS' : 'FAIL', `Hold=true,HoldUrl=… returned ${holdUrl.status}${errText(holdUrl)}`);
                 const mute = await api('POST', `/Conferences/${confSid}/Participants/${partSid}.json`, { Muted: 'true' });
                 record('P5 (mute participant)', ok(mute) ? 'PASS' : 'FAIL', `Muted=true returned ${mute.status}${errText(mute)}`);
                 const unhold = await api('POST', `/Conferences/${confSid}/Participants/${partSid}.json`, { Hold: 'false', Muted: 'true' });
                 record('P5 (unhold/mute)', ok(unhold) ? 'PASS' : 'FAIL', `Hold=false,Muted=true returned ${unhold.status}${errText(unhold)}`);
-                const kick = await api('DELETE', `/Conferences/${confSid}/Participants/${partSid}.json`);
-                record('P5 (remove participant)', ok(kick) || kick.status === 404 ? 'PASS' : 'FAIL',
-                    `DELETE returned ${kick.status}${kick.status === 404 ? ' (already gone after redirect; treated as accepted)' : ''}`);
+                const kickSecond = secondSid
+                    ? await api('DELETE', `/Conferences/${confSid}/Participants/${secondSid}.json`)
+                    : await api('DELETE', `/Conferences/${confSid}/Participants/${partSid}.json`);
+                record('P5 (remove participant)', ok(kickSecond) || kickSecond.status === 404 ? 'PASS' : 'FAIL',
+                    `DELETE of the dialed-in participant returned ${kickSecond.status}`);
             }
         }
 
@@ -227,6 +257,26 @@ async function liveChecks() {
         // Best-effort teardown: end whatever is still live.
         const end = await api('POST', `/Calls/${callSid}.json`, { Status: 'completed' });
         record('TEARDOWN', ok(end) || end.status === 404 ? 'PASS' : 'FAIL', `terminate returned ${end.status}`);
+    }
+
+    // P7 (conference recording): record-from-start only produces a recording
+    // once the conference actually started with two participants, and the
+    // recording resource appears after the conference completes.
+    if (confRecordSid) {
+        let confStatus = 'unknown';
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+            await settle(2000);
+            const conf = await api('GET', `/Conferences/${confRecordSid}.json`);
+            confStatus = String(conf.body?.status ?? conf.body?.Status ?? '').toLowerCase() || confStatus;
+            if (confStatus === 'completed') break;
+        }
+        const recs = await api('GET', `/Conferences/${confRecordSid}/Recordings.json`);
+        const listed = recs.body?.Recordings ?? recs.body?.recordings ?? [];
+        const confRecs = Array.isArray(listed) ? listed : [];
+        record('P7 (conference recording)', confRecs.length > 0 ? 'PASS' : 'FAIL',
+            confRecs.length > 0
+                ? `conference ${confRecordSid} (${confStatus}) produced ${confRecs.length} recording(s): ${confRecs.map((r) => `${r.sid ?? r.Sid} ${r.status ?? r.Status} ${r.duration ?? r.Duration ?? '?'}s`).join(', ')}`
+                : `conference ${confRecordSid} ended (${confStatus}); GET Recordings.json returned ${recs.status} with 0 recordings despite record="record-from-start" and two connected participants`);
     }
 }
 
